@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -293,6 +294,20 @@ def port_listening(host: str, port: int) -> bool:
 		return probe.connect_ex((host, port)) == 0
 
 
+def tunnel_reachability(session: dict[str, Any]) -> bool | None:
+	try:
+		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+			probe.settimeout(0.3)
+			result = probe.connect_ex(("127.0.0.1", int(session["remote_port"])))
+	except OSError:
+		return None
+	if result == 0:
+		return True
+	if result == errno.ECONNREFUSED:
+		return False
+	return None
+
+
 def allocate_port(store: SessionStore) -> int:
 	reserved = {
 		int(session["remote_port"])
@@ -305,8 +320,9 @@ def allocate_port(store: SessionStore) -> int:
 	raise SupportError("没有可用的反向 SSH 端口")
 
 
-def run(*args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-	return subprocess.run(args, input=input_text, text=True, check=True, capture_output=True)
+def run(*args: str, input_text: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+	return subprocess.run(args, input=input_text, stdin=subprocess.DEVNULL if input_text is None else None,
+		text=True, check=True, capture_output=True, timeout=timeout)
 
 
 def create_tunnel_identity(session_id: str, customer: str, settings: Settings) -> tuple[str, str, str]:
@@ -487,7 +503,7 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
 	secret_fields = {
 		"token_hash", "tunnel_private_key", "operator_public_key", "enroll_nonce",
 		"enrollment_private_key", "enrollment_public_key", "download_id",
-		"lease_private_key", "lease_public_key",
+		"lease_private_key", "lease_public_key", "close_events",
 	}
 	return {key: value for key, value in session.items() if key not in secret_fields}
 
@@ -615,8 +631,8 @@ def confirm_session_replacement(
 	This deliberately does not consume the new enrollment token. The customer can
 	retry safely if local cleanup fails after the confirmation.
 	"""
-	now = int(time.time())
 	with store.locked():
+		now = int(time.time())
 		new_session = store.load(new_session_id)
 		if not enrollment_authenticated(new_session, token, key_authenticated):
 			raise SupportError("会话码无效")
@@ -629,10 +645,10 @@ def confirm_session_replacement(
 		if existing_session_id == new_session_id:
 			raise SupportError("本机登记的会话与新会话相同")
 		existing_session = store.load(existing_session_id)
-		if existing_session["status"] not in {"closed", "expired"}:
+		if existing_session["status"] not in {"closed", "expired"} and now < existing_session["expires_at"]:
 			raise SupportError(
 				f"本机登记的旧支持会话仍处于活动状态（连接 ID：{existing_session_id}，"
-				f"名称：{existing_session.get('customer') or '未命名'}）。"
+				f"名称：{existing_session.get('customer') or '未命名'}，状态：{existing_session['status']}）。"
 				"请在 Connect 的“远程会话”中按此 ID 或名称查找并关闭，再重试。"
 			)
 	return existing_session_id
@@ -706,27 +722,42 @@ def terminate_session(
 		store.transition(session, "revoking")
 		session.pop("enrollment_private_key", None)
 		session.pop("enrollment_public_key", None)
-		remove_customer_script(store.settings, session)
 		store.save(session)
-		rewrite_enrollment_authorized_keys(store)
+	remove_customer_script(store.settings, session)
+	rewrite_enrollment_authorized_keys(store)
 	if session.get("portable_operator"):
 		rewrite_portable_authorized_keys(store)
-	with contextlib.suppress(subprocess.CalledProcessError):
-		run("pkill", "-KILL", "-u", session["tunnel_user"])
+	with contextlib.suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired):
+		run("pkill", "-KILL", "-u", session["tunnel_user"], timeout=1)
 	authorized_key_path = store.settings.authorized_keys_dir / session["tunnel_user"]
 	with contextlib.suppress(FileNotFoundError):
 		authorized_key_path.unlink()
-	if os.geteuid() == 0:
-		with contextlib.suppress(subprocess.CalledProcessError):
-			run("userdel", session["tunnel_user"])
+
+	def user_exists() -> bool:
+		result = subprocess.run(
+			["getent", "passwd", session["tunnel_user"]], check=False, capture_output=True, timeout=1,
+		)
+		# getent uses 2 for a key that could not be found. Other failures are inconclusive.
+		return result.returncode != 2
+
+	deadline = time.monotonic() + 1
+	user_still_exists = True
 	for _ in range(10):
-		if not port_listening("127.0.0.1", int(session["remote_port"])):
+		try:
+			user_still_exists = user_exists()
+			if user_still_exists and os.geteuid() == 0:
+				with contextlib.suppress(subprocess.CalledProcessError):
+					run("userdel", session["tunnel_user"], timeout=1)
+				user_still_exists = user_exists()
+		except subprocess.TimeoutExpired:
+			user_still_exists = True
+			break
+		if not user_still_exists and not port_listening("127.0.0.1", int(session["remote_port"])):
+			break
+		if time.monotonic() >= deadline:
 			break
 		time.sleep(0.05)
-	user_still_exists = subprocess.run(
-		["getent", "passwd", session["tunnel_user"]],
-		check=False, capture_output=True,
-	).returncode == 0
+
 	if authorized_key_path.exists() or user_still_exists or port_listening("127.0.0.1", int(session["remote_port"])):
 		raise SupportError(f"会话 {session['id']} 撤销未完成，将由 GC 重试")
 	session.pop("tunnel_private_key", None)
@@ -833,15 +864,17 @@ def customer_command(settings: Settings, session: dict[str, Any]) -> str:
 	return f"curl -fsS --proto '=https' --tlsv1.2 {shlex.quote(url)} | sudo bash"
 
 
-def set_customer_platform(store: SessionStore, session_id: str, platform: str) -> dict[str, Any]:
+def set_customer_platform(store: SessionStore, session_id: str, platform: str, expected: str | None = None) -> dict[str, Any]:
 	if platform not in {"linux", "windows"}:
 		raise SupportError("客户操作系统无效")
 	with store.locked():
 		session = store.load(session_id)
+		if expected is not None and session.get("platform", "linux") != expected:
+			raise SupportError("TSUITE_ACTION_ERROR platform_conflict")
 		if session["status"] != "issued":
 			raise SupportError("客户已接入，不能再切换客户机操作系统")
-		if int(time.time()) >= int(session.get("expires_at", 0)):
-			raise SupportError("支持会话已过期")
+		if int(time.time()) >= min(session["expires_at"], session["token_expires_at"]):
+			raise SupportError("TSUITE_ACTION_ERROR session_ended")
 		if platform == "windows":
 			for name in ("bootstrap.ps1", "windows-client.ps1"):
 				if not store.settings.bootstrap_path.with_name(name).is_file():
@@ -897,7 +930,8 @@ def build_parser() -> argparse.ArgumentParser:
 	set_platform.add_argument("session_id")
 	set_platform.add_argument("platform", choices=("linux", "windows"))
 	set_platform.add_argument("--json", action="store_true")
-	subparsers.add_parser("list")
+	set_platform.add_argument("--expected-platform", choices=("pending", "linux", "windows"))
+	subparsers.add_parser("list").add_argument("--json", action="store_true")
 	subparsers.add_parser("policy-show")
 	policy = subparsers.add_parser("policy-set")
 	policy.add_argument("--seconds", type=int, required=True)
@@ -908,6 +942,11 @@ def build_parser() -> argparse.ArgumentParser:
 	close.add_argument("--closed-by", required=True)
 	close.add_argument("--mode", required=True, choices=("normal", "force"))
 	close.add_argument("--reason", required=True)
+	close.add_argument("--web-provider", choices=("github", "local"))
+	close.add_argument("--request-id", type=lambda value: value if re.fullmatch(r"[a-f0-9]{12}", value) else parser.error("invalid request ID"))
+	close.add_argument("--require-offline", action="store_true")
+	close.add_argument("--certificate-generation", type=int)
+	close.add_argument("--client-cleanup-reported", action="store_true")
 	subparsers.add_parser("gc")
 	enroll_parser = subparsers.add_parser("enroll-ssh")
 	enroll_parser.add_argument("session_id")
@@ -944,22 +983,49 @@ def main() -> int:
 
 		elif args.command == "show":
 			result = public_session(store.load(args.session_id))
-			result["tunnel_reachable"] = port_listening("127.0.0.1", int(result["remote_port"]))
+			result["tunnel_reachable"] = tunnel_reachability(result)
 			print(json.dumps(result, ensure_ascii=False) if args.json else json.dumps(result, ensure_ascii=False, indent=2))
 		elif args.command == "set-platform":
-			result = set_customer_platform(store, args.session_id, args.platform)
+			result = set_customer_platform(store, args.session_id, args.platform, args.expected_platform)
 			print(json.dumps(result, ensure_ascii=False) if args.json else result["customer_command"])
 		elif args.command == "list":
-			for session in store.all():
-				print(f"{session['id']}\t{session['customer']}\t{session['status']}\t{session['remote_port']}")
+			sessions = store.all()
+			if args.json:
+				rows = []
+				for session in sessions:
+					if session["status"] not in {"issued", "enrolled", "revoking"}:
+						continue
+					row = {key: session.get(key) for key in ("id", "customer", "status", "remote_port", "created_by", "expires_at")}
+					row["tunnel_reachable"] = tunnel_reachability(session)
+					rows.append(row)
+				print(json.dumps(rows, ensure_ascii=False))
+			else:
+				for session in sessions:
+					print(f"{session['id']}\t{session['customer']}\t{session['status']}\t{session['remote_port']}")
 		elif args.command == "close":
 			with store.locked():
 				session = store.load(args.session_id)
 				if session["status"] not in {"closed", "expired"}:
+					if args.require_offline:
+						reachable = tunnel_reachability(session)
+						if reachable is not False:
+							raise SupportError("TSUITE_ACTION_ERROR " + ("force_online" if reachable else "tunnel_probe_failed"))
+					if args.web_provider or args.certificate_generation is not None or session["status"] == "revoking":
+						event = {
+							"closed_by": validate_created_by(args.closed_by),
+							"mode": args.mode, "reason": validate_purpose(args.reason), "at": int(time.time()),
+						}
+						if args.web_provider:
+							event.update(provider=args.web_provider, request_id=args.request_id)
+						if args.certificate_generation is not None:
+							event.update(certificate_generation=args.certificate_generation,
+								client_cleanup_reported=args.client_cleanup_reported and session["status"] != "issued")
+						session.setdefault("close_events", []).append(event)
+						store.save(session)
 					terminate_session(
 						store,
 						session,
-						"closed",
+						gc_terminal_status(session) if session["status"] == "revoking" else "closed",
 						closed_by=args.closed_by,
 						close_mode=args.mode,
 						close_reason=args.reason,
@@ -995,7 +1061,7 @@ def main() -> int:
 			enroll_ssh(store, args.session_id)
 		return 0
 	except SupportError as error:
-		print(f"错误: {error}", file=sys.stderr)
+		print(str(error) if str(error).startswith("TSUITE_ACTION_ERROR ") else f"错误: {error}", file=sys.stderr)
 		return 1
 
 

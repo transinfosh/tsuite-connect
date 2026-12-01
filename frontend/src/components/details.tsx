@@ -12,7 +12,7 @@ import {
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Back, CopyButton, Status } from './shared'
-import { statusLabels, type Platform, type PlatformField } from '@/lib/types'
+import { activeSession, statusLabels, tunnelLabel, type OperatorPlatform, type PlatformField } from '@/lib/types'
 import type { ConsoleModel } from '@/lib/use-console'
 
 export function Detail({ model: m }: { model: ConsoleModel }) {
@@ -68,12 +68,12 @@ export function Detail({ model: m }: { model: ConsoleModel }) {
           <CardFooter className="flex flex-wrap items-center justify-between gap-2 border-t px-4 pt-3">
             <p className="text-sm text-muted-foreground">
               {m.selected.status === 'revoking'
-                ? '正在关闭，请稍后刷新状态。'
+                ? '会话正在撤销，可以重试关闭。'
                 : ['closed', 'expired'].includes(m.selected.status)
                   ? '会话已结束，不再接受客户连接。'
                   : '关闭前会先确认客户侧清理，再撤销连接。'}
             </p>
-            {['issued', 'enrolled'].includes(m.selected.status) && (
+            {activeSession(m.selected) && (
               <Button
                 variant="outline"
                 size="sm"
@@ -83,8 +83,21 @@ export function Detail({ model: m }: { model: ConsoleModel }) {
                   m.setCloseTarget(m.selected)
                 }}
               >
-                关闭会话
+                {m.selected.status === 'revoking' ? '重试关闭' : '关闭会话'}
               </Button>
+            )}
+            {m.selected.can_reissue && (
+              <Button variant="outline" size="sm" disabled={m.busy} onClick={() => void m.reissueGrant(m.selected!)}>
+                重新生成控制机命令
+              </Button>
+            )}
+            {m.selected.can_reissue && (
+              <p className="text-sm text-muted-foreground">旧设备已领取的凭据在会话关闭前仍有效。</p>
+            )}
+            {m.selected.grant_status && (
+              <p className="text-sm text-muted-foreground">操作端授权：{
+                { pending: '待领取', claimed: '已领取', expired: '已过期' }[m.selected.grant_status]
+              }</p>
             )}
           </CardFooter>
         </Card>
@@ -94,6 +107,8 @@ export function Detail({ model: m }: { model: ConsoleModel }) {
 }
 export function CommandsView({ model: m }: { model: ConsoleModel }) {
   const commands = m.commands!
+  const detail = m.commandDetail?.id === commands.id ? m.commandDetail : null
+  const canCopy = !detail || (activeSession(detail) && detail.status !== 'revoking')
   const switching = Object.keys(m.platformPending).length > 0
   const sections: {
     key: 'customer_command' | 'operator_command'
@@ -128,13 +143,25 @@ export function CommandsView({ model: m }: { model: ConsoleModel }) {
         </div>
         <Badge variant="outline">
           <ShieldCheck />
-          准备连接
+          {detail ? (detail.status === 'enrolled' ? tunnelLabel(detail) : statusLabels[detail.status]) : '准备连接'}
         </Badge>
+        <div className="flex flex-wrap gap-2">
+          {detail?.can_reissue && (
+            <Button size="sm" variant="outline" disabled={m.busy} onClick={() => void m.reissueGrant(detail)}>
+              重新生成控制机命令
+            </Button>
+          )}
+          {detail && activeSession(detail) && (
+            <Button size="sm" variant="outline" disabled={m.busy} onClick={() => m.setCloseTarget(detail)}>
+              {detail.status === 'revoking' ? '重试关闭' : '关闭会话'}
+            </Button>
+          )}
+        </div>
       </header>
       <Alert>
         <ShieldCheck />
         <AlertDescription>
-          以下内容包含一次性授权，只在当前页面显示。离开或刷新后无法重新获取，请在 15 分钟内领取。
+          请在 15 分钟内领取一次性授权。可在会话详情重新生成命令。旧设备已领取的凭据在会话关闭前仍有效。
         </AlertDescription>
       </Alert>
       {sections
@@ -155,7 +182,7 @@ export function CommandsView({ model: m }: { model: ConsoleModel }) {
                       aria-label={`${section.title}操作系统`}
                       aria-busy={!!m.platformPending[section.field]}
                     >
-                      {(['linux', 'windows'] as Platform[]).map((platform) => (
+                      {(['linux', 'windows', ...(section.field === 'operator_platform' && m.ctlArtifacts?.['tsuite-ctl-darwin-arm64'] ? ['darwin'] : [])] as OperatorPlatform[]).map((platform) => (
                         <Button
                           key={platform}
                           variant={commands[section.field] === platform ? 'secondary' : 'ghost'}
@@ -168,7 +195,7 @@ export function CommandsView({ model: m }: { model: ConsoleModel }) {
                           }
                           onClick={() => m.switchPlatform(section.field, platform)}
                         >
-                          {platform === 'linux' ? 'Linux' : 'Windows'}
+                          {platform === 'linux' ? 'Linux' : platform === 'windows' ? 'Windows' : 'macOS'}
                         </Button>
                       ))}
                       {m.platformPending[section.field] && (
@@ -180,7 +207,7 @@ export function CommandsView({ model: m }: { model: ConsoleModel }) {
                   )}
                   <CopyButton
                     value={commands[section.key]!}
-                    disabled={!!m.platformPending[section.field]}
+                    disabled={!canCopy || !!m.platformPending[section.field]}
                     label={`复制${section.title}命令`}
                   />
                 </div>
@@ -202,7 +229,7 @@ export function CommandsView({ model: m }: { model: ConsoleModel }) {
                     </h3>
                     <CopyButton
                       value={commands.ai_instructions}
-                      disabled={!!switching}
+                      disabled={!canCopy || !!switching}
                       label="复制 AI 操作说明"
                     />
                   </div>

@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
@@ -14,6 +15,27 @@ namespace TSuiteConnect {
         public static void ReplaceFile(string source, string destination) {
             File.Replace(source, destination, null);
         }
+
+        public static void MakePrivate(string path, string sid, bool directory) {
+            FileSystemSecurity security = directory ? (FileSystemSecurity)new DirectorySecurity() : new FileSecurity();
+            string inheritance = directory ? "OICI" : "";
+            security.SetSecurityDescriptorSddlForm("D:P(A;" + inheritance + ";FA;;;" + sid + ")", AccessControlSections.Access);
+            Check(SetFileSecurity(path, 0x80000004u, security.GetSecurityDescriptorBinaryForm()));
+        }
+
+        public static void StartDetached(string executable, string[] arguments) {
+            StartupInfoEx startup = new StartupInfoEx();
+            startup.info.cb = Marshal.SizeOf(typeof(StartupInfo));
+            ProcessInformation process;
+            const uint detachedProcess = 0x00000008;
+            Check(CreateProcess(executable, new StringBuilder(Quote(executable) + " " + Arguments(arguments)),
+                IntPtr.Zero, IntPtr.Zero, false, detachedProcess, IntPtr.Zero, null, ref startup, out process));
+            CloseHandle(process.thread);
+            CloseHandle(process.process);
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetFileSecurity(string path, uint information, byte[] descriptor);
 
         public static void CreateSessionDirectory(string path) {
             // Directory.CreateDirectory is idempotent; native CreateDirectory refuses an existing identity.

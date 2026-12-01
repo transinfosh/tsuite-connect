@@ -156,6 +156,14 @@ export default function App() {
                   <Detail model={m} />
                 )}
               </div>
+              {!!Object.keys(m.ctlArtifacts || {}).length && (
+                <div className="flex flex-wrap gap-3 border-t pt-3 text-xs">
+                  {Object.keys(m.ctlArtifacts || {}).map((name) => (
+                    <a className="underline" key={name} href={'/connect/operator-ctl/' + name}>{name}</a>
+                  ))}
+                  <a className="underline" href="/connect/operator-ctl/SHA256SUMS">SHA-256</a>
+                </div>
+              )}
             </main>
             <SessionDialogs model={m} />
           </>

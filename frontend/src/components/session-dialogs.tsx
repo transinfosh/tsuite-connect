@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -12,6 +12,13 @@ import type { ConsoleModel } from '@/lib/use-console'
 
 export function SessionDialogs({ model: m }: { model: ConsoleModel }) {
   const [form, setForm] = useState({ customer: '', purpose: '' })
+  const [force, setForce] = useState(false)
+  const [reason, setReason] = useState('')
+  const canForce = Boolean(m.closeTarget && (m.user?.is_admin || m.closeTarget.tunnel_reachable === false))
+  useEffect(() => {
+    setForce(false)
+    setReason('')
+  }, [m.closeTarget?.id])
   return (
     <>
       <Dialog
@@ -76,21 +83,33 @@ export function SessionDialogs({ model: m }: { model: ConsoleModel }) {
       >
         <ManagedDialogContent busy={m.busy}>
           <DialogHeader>
-            <DialogTitle>关闭这个会话？</DialogTitle>
+            <DialogTitle>{force ? '强制关闭这个会话？' : '关闭这个会话？'}</DialogTitle>
             <DialogDescription>
-              系统会先确认客户侧清理，再撤销连接。正在操作的终端会断开，此操作无法恢复。
+              {force
+                ? '撤销连接可能留下客户机上的临时配置。关闭原因和操作者将记录在审计中。'
+                : '系统会先确认客户侧清理，再撤销连接。正在操作的终端会断开，此操作无法恢复。'}
             </DialogDescription>
           </DialogHeader>
           <code className="rounded-md border bg-muted p-3 font-mono text-xs">
             {m.closeTarget?.id}
           </code>
+          {force && (
+            <Field id="force-reason" label="强制关闭原因" value={reason} maxLength={200}
+              onChange={(event) => setReason(event.target.value)} required />
+          )}
           <ErrorNotice error={m.error} />
           <DialogFooter>
             <Button variant="outline" disabled={m.busy} onClick={() => m.setCloseTarget(null)}>
               继续保留
             </Button>
-            <Button variant="destructive" disabled={m.busy} onClick={() => m.closeSession()}>
-              <Busy active={m.busy}>{m.busy ? '正在确认清理…' : '确认关闭'}</Busy>
+            {canForce && (
+              <Button variant="outline" disabled={m.busy} onClick={() => { m.setError(null); setForce(!force) }}>
+                {force ? '改为正常关闭' : '强制关闭'}
+              </Button>
+            )}
+            <Button variant="destructive" disabled={m.busy || (force && (!canForce || !reason.trim()))}
+              onClick={() => m.closeSession(force ? reason : undefined)}>
+              <Busy active={m.busy}>{m.busy ? '正在关闭…' : force ? '确认强制关闭' : '确认关闭'}</Busy>
             </Button>
           </DialogFooter>
         </ManagedDialogContent>

@@ -44,6 +44,47 @@ sudoers_file="/etc/sudoers.d/tsuite-support-session"
 [[ -f "$sudoers_file" ]] || die "缺少 support-session 基础 sudoers 配置"
 visudo -cf "$sudoers_file" >/dev/null || die "support-session 基础 sudoers 配置无效"
 
+# The bridge account can differ from the administrator account in install.sh.
+# Extend only the structured read action on the existing fixed manager path.
+list_rule="$(mktemp /etc/sudoers.d/.tsuite-support-console-list.XXXXXX)"
+ssh_rule="$(mktemp /etc/ssh/sshd_config.d/.tsuite-support-console.XXXXXX)"
+ssh_target="/etc/ssh/sshd_config.d/91-tsuite-support-console.conf"
+ssh_backup=""
+cleanup_staging() {
+	rm -f -- "$list_rule" "$ssh_rule"
+	if [[ -n "$ssh_backup" ]]; then
+		unlink "$ssh_backup"
+	fi
+}
+trap cleanup_staging EXIT
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/tsuite-support-session --config /etc/tsuite-support/config.json list --json\n' \
+	"$OPERATOR_USER" >"$list_rule"
+chmod 0440 "$list_rule"
+visudo -cf "$list_rule" >/dev/null || die "控制台 JSON 列表 sudoers 校验失败"
+cat >"$ssh_rule" <<EOF
+Match User $OPERATOR_USER
+    ExposeAuthInfo yes
+    AcceptEnv TSUITE_CLIENT_CLEANUP_REPORTED
+Match all
+EOF
+if [[ -f "$ssh_target" ]]; then
+	ssh_backup="$(mktemp /etc/ssh/sshd_config.d/.tsuite-support-console.backup.XXXXXX)"
+	cp -a "$ssh_target" "$ssh_backup"
+fi
+install -m 0644 -o root -g root "$ssh_rule" "$ssh_target"
+if ! sshd -t || ! sshd -T -C "user=$OPERATOR_USER,host=localhost,addr=127.0.0.1" | grep -Fx 'exposeauthinfo yes' >/dev/null \
+	|| ! systemctl reload ssh; then
+	if [[ -n "$ssh_backup" ]]; then
+		cp -a "$ssh_backup" "$ssh_target"
+	else
+		unlink "$ssh_target"
+	fi
+	systemctl reload ssh || true
+	die "操作端证书审计配置失败，已恢复之前的 SSH 配置"
+fi
+install -m 0440 -o root -g root "$list_rule" /etc/sudoers.d/tsuite-support-console-list
+visudo -c >/dev/null || die "完整 sudoers 配置校验失败"
+
 operator_home="$(getent passwd "$OPERATOR_USER" | cut -d: -f6)"
 [[ -n "$operator_home" && "$operator_home" == /* ]] || die "无法读取运维用户 Home"
 install -d -m 0700 -o "$OPERATOR_USER" -g "$operator_group" "$operator_home/.ssh"

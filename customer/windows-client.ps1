@@ -424,9 +424,9 @@ function Set-OpenSshRuntimePermissions([string]$Path, [bool]$Recursive) {
     }
 }
 
-function Assert-OpenSshRuntimePermissions([string]$Path) {
+function Assert-OpenSshRuntimePermissions([string]$Path, [bool]$AllowFile = $false) {
     $item = Get-Item -LiteralPath $Path -Force
-    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    if ((-not $item.PSIsContainer -and -not $AllowFile) -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'OpenSSH runtime path must be a regular directory.'
     }
     $acl = Get-Acl -LiteralPath $Path

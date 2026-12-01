@@ -74,6 +74,10 @@ command -v systemctl >/dev/null 2>&1 || die "缺少 systemd"
 command -v useradd >/dev/null 2>&1 || die "缺少 useradd"
 command -v visudo >/dev/null 2>&1 || die "缺少 visudo"
 [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || die "客户服务器缺少 Ed25519 SSH Host Key"
+# Serialize the local check, cleanup and installation with concurrent bootstraps.
+command -v flock >/dev/null 2>&1 || die "缺少 flock"
+exec 8>>/run/tsuite-support-bootstrap.lock
+flock -x 8
 if [[ -e /etc/tsuite-support-client ]]; then
 	[[ -d /etc/tsuite-support-client && ! -L /etc/tsuite-support-client ]] ||
 		die "本机支持会话残留不是安全目录，请人工检查"

@@ -11,6 +11,7 @@ import html
 import json
 import os
 import pathlib
+import re
 import secrets
 import shlex
 import sqlite3
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import struct
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,10 +28,27 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Any, Callable, Iterable
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from socketserver import ThreadingMixIn
+from wsgiref.util import FileWrapper
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 
 MAX_BODY_BYTES = 8192
+ACTION_ERRORS = {
+	"claim_invalid_request": (400, "授权请求无效。"),
+	"claim_invalid_token": (401, "授权无效，请使用最新控制机命令。"),
+	"claim_already_consumed": (409, "授权已经领取，请从控制台重新生成。"),
+	"claim_expired": (410, "授权已过期，请从控制台重新生成。"),
+	"session_ended": (410, "会话已经结束或不可接入。"),
+	"grant_forbidden": (403, "只有会话创建者或管理员可以重新签发授权。"),
+	"grant_conflict": (409, "操作端授权已更新，请刷新状态后重试。"),
+	"grant_unavailable": (409, "此会话没有可重新签发的操作端授权。"),
+	"force_online": (409, "客户隧道仍在线，只有管理员可以强制关闭。"),
+	"tunnel_probe_failed": (502, "无法确认客户隧道状态，请稍后重试。"),
+	"platform_conflict": (409, "会话系统状态已变化，请刷新后重试。"),
+	"operation_timeout": (504, "远程操作超时，结果尚未确认。请刷新状态。"),
+}
+
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 LOCAL_LOGIN_TTL_SECONDS = 5 * 60
@@ -37,7 +56,7 @@ LOCAL_INVITE_TTL_SECONDS = 30 * 60
 ACTION = "/usr/local/bin/tsuite-connect-console-action"
 BROKER_USER = "tsuite-connect-operator"
 ACTIVE_STATUSES = {"issued", "enrolled", "revoking"}
-CLOSABLE_STATUSES = {"issued", "enrolled"}
+CLOSABLE_STATUSES = {"issued", "enrolled", "revoking"}
 STATUS_PRESENTATION = {
 	"issued": ("等待客户", "pending"),
 	"enrolled": ("已连接", "active"),
@@ -67,6 +86,8 @@ DETAIL_FIELD_LABELS = {
 	"tunnel_user": "隧道用户",
 	"tunnel_reachable": "隧道可达",
 	"customer_host_key": "客户 SSH Host Key",
+	"customer_ssh_user": "客户 SSH 用户",
+	"portable_operator": "支持操作端授权",
 	"platform": "操作系统",
 }
 DETAIL_FIELD_ORDER = tuple(DETAIL_FIELD_LABELS)
@@ -98,6 +119,7 @@ class Settings:
 	local_totp_secret: str | None = None
 	github_callback_url: str | None = None
 	session_ttl_seconds: int = SESSION_TTL_SECONDS
+	ctl_artifacts: pathlib.Path | None = None
 
 	@classmethod
 	def load(cls, path: pathlib.Path) -> "Settings":
@@ -107,6 +129,7 @@ class Settings:
 			raise ConsoleError("控制台配置必须是 JSON 对象")
 		settings = cls(
 			session_ttl_seconds=value.get("session_ttl_seconds", SESSION_TTL_SECONDS),
+			ctl_artifacts=pathlib.Path(value["ctl_artifacts"]) if value.get("ctl_artifacts") else None,
 			github_callback_url=value.get("github_callback_url"),
 			client_id=str(value["github_client_id"]),
 			client_secret=str(value["github_client_secret"]),
@@ -164,7 +187,10 @@ class Store:
 		self.session_ttl_seconds = session_ttl_seconds
 		self.path = state_dir / "console.sqlite3"
 		state_dir.mkdir(parents=True, exist_ok=True)
+		self.cleanup_lock = threading.Lock()
+		self.cleanup_at = 0.0
 		with self.connection() as connection:
+			connection.execute("PRAGMA journal_mode=WAL")
 			connection.executescript(
 				"""
 				CREATE TABLE IF NOT EXISTS oauth_state (
@@ -215,7 +241,7 @@ class Store:
 				connection.execute("ALTER TABLE web_session ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'github'")
 
 	def connect(self) -> sqlite3.Connection:
-		connection = sqlite3.connect(self.path)
+		connection = sqlite3.connect(self.path, timeout=5)
 		connection.row_factory = sqlite3.Row
 		return connection
 
@@ -229,12 +255,20 @@ class Store:
 			connection.close()
 
 	def cleanup(self) -> None:
-		now = int(time.time())
-		with self.connection() as connection:
-			connection.execute("DELETE FROM oauth_state WHERE created_at < ?", (now - OAUTH_STATE_TTL_SECONDS,))
-			connection.execute("DELETE FROM web_session WHERE expires_at < ?", (now,))
-			connection.execute("DELETE FROM local_login_challenge WHERE created_at < ?", (now - LOCAL_LOGIN_TTL_SECONDS,))
-			connection.execute("DELETE FROM local_user_invite WHERE expires_at < ?", (now,))
+		if time.monotonic() < self.cleanup_at or not self.cleanup_lock.acquire(blocking=False):
+			return
+		try:
+			if time.monotonic() < self.cleanup_at:
+				return
+			now = int(time.time())
+			with self.connection() as connection:
+				connection.execute("DELETE FROM oauth_state WHERE created_at < ?", (now - OAUTH_STATE_TTL_SECONDS,))
+				connection.execute("DELETE FROM web_session WHERE expires_at < ?", (now,))
+				connection.execute("DELETE FROM local_login_challenge WHERE created_at < ?", (now - LOCAL_LOGIN_TTL_SECONDS,))
+				connection.execute("DELETE FROM local_user_invite WHERE expires_at < ?", (now,))
+			self.cleanup_at = time.monotonic() + 60
+		finally:
+			self.cleanup_lock.release()
 
 	def ensure_bootstrap_admin(self, settings: Settings) -> None:
 		if not (settings.local_admin_user and settings.local_password_hash and settings.local_totp_secret):
@@ -296,16 +330,20 @@ class Store:
 	def prepare_local_user_invite(self, token: str, password_hash: str, totp_secret: str) -> None:
 		token_hash = hashlib.sha256(token.encode()).hexdigest()
 		with self.connection() as connection:
-			connection.execute("UPDATE local_user_invite SET password_hash = ?, totp_secret = ? WHERE token_hash = ?", (password_hash, totp_secret, token_hash))
+			if connection.execute("UPDATE local_user_invite SET password_hash = ?, totp_secret = ? WHERE token_hash = ? AND expires_at > ? AND attempts < 5 AND password_hash IS NULL", (password_hash, totp_secret, token_hash, int(time.time()))).rowcount != 1:
+				raise ConsoleError("邀请状态无效")
 
 	def fail_local_user_invite(self, token: str) -> None:
 		with self.connection() as connection:
 			connection.execute("UPDATE local_user_invite SET attempts = attempts + 1 WHERE token_hash = ?", (hashlib.sha256(token.encode()).hexdigest(),))
 
-	def activate_local_user_invite(self, token: str) -> None:
+	def activate_local_user_invite(self, token: str, verified_secret: str) -> None:
 		token_hash = hashlib.sha256(token.encode()).hexdigest()
 		with self.connection() as connection:
-			invite = connection.execute("SELECT * FROM local_user_invite WHERE token_hash = ?", (token_hash,)).fetchone()
+			invite = connection.execute(
+				"DELETE FROM local_user_invite WHERE token_hash = ? AND expires_at > ? AND attempts < 5 AND totp_secret = ? RETURNING *",
+				(token_hash, int(time.time()), verified_secret),
+			).fetchone()
 			if invite is None or not invite["password_hash"] or not invite["totp_secret"]:
 				raise ConsoleError("邀请状态无效")
 			connection.execute(
@@ -314,7 +352,6 @@ class Store:
 				(invite["username"], invite["display_name"], invite["password_hash"], invite["totp_secret"], invite["is_admin"], invite["created_by"], int(time.time())),
 			)
 			connection.execute("DELETE FROM web_session WHERE login = ? AND auth_provider = 'local'", (invite["username"],))
-			connection.execute("DELETE FROM local_user_invite WHERE token_hash = ?", (token_hash,))
 
 	def new_local_login_challenge(self, login: str) -> str:
 		challenge_id = secrets.token_urlsafe(32)
@@ -339,9 +376,22 @@ class Store:
 		with self.connection() as connection:
 			connection.execute("UPDATE local_login_challenge SET attempts = attempts + 1 WHERE id = ?", (challenge_id,))
 
-	def consume_local_login_challenge(self, challenge_id: str) -> None:
+	def complete_local_login(self, challenge_id: str, user: sqlite3.Row) -> str:
+		session_id, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+		now = int(time.time())
 		with self.connection() as connection:
-			connection.execute("DELETE FROM local_login_challenge WHERE id = ?", (challenge_id,))
+			deleted = connection.execute(
+				"DELETE FROM local_login_challenge WHERE id = ? AND login = ? AND created_at >= ? AND attempts < 5 "
+				"AND EXISTS (SELECT 1 FROM local_user WHERE username = ? AND enabled = 1 AND totp_secret = ?)",
+				(challenge_id, user["username"], now - LOCAL_LOGIN_TTL_SECONDS, user["username"], user["totp_secret"]),
+			)
+			if deleted.rowcount != 1:
+				raise ConsoleError("身份验证已过期或已使用。", code="challenge_expired", status=HTTPStatus.UNAUTHORIZED)
+			connection.execute(
+				"INSERT INTO web_session(id, login, name, csrf, expires_at, is_admin, auth_provider) VALUES (?, ?, ?, ?, ?, ?, 'local')",
+				(session_id, user["username"], user["display_name"], csrf, now + self.session_ttl_seconds, user["is_admin"]),
+			)
+		return session_id
 
 	def new_oauth_state(self) -> tuple[str, str]:
 		state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
@@ -354,8 +404,7 @@ class Store:
 
 	def consume_oauth_state(self, state: str) -> str | None:
 		with self.connection() as connection:
-			row = connection.execute("SELECT verifier, created_at FROM oauth_state WHERE state = ?", (state,)).fetchone()
-			connection.execute("DELETE FROM oauth_state WHERE state = ?", (state,))
+			row = connection.execute("DELETE FROM oauth_state WHERE state = ? RETURNING verifier, created_at", (state,)).fetchone()
 		if row is None or int(row["created_at"]) < int(time.time()) - OAUTH_STATE_TTL_SECONDS:
 			return None
 		return str(row["verifier"])
@@ -497,20 +546,34 @@ def totp_qr_data_uri(uri: str) -> str:
 	return "data:image/svg+xml;base64," + base64.b64encode(result.stdout).decode()
 
 
-def manager(*arguments: str, input_text: str | None = None) -> str:
+def manager(*arguments: str, input_text: str | None = None, request_id: str | None = None) -> str:
 	operation = str(arguments[0]) if arguments else "unknown"
+	argv = list(arguments)
+	for flag in ("--purpose", "--created-by", "--closed-by"):
+		if flag in argv:
+			index = argv.index(flag)
+			if index + 1 < len(argv) and argv[index + 1].startswith("-"):
+				argv[index:index + 2] = [flag + "=" + argv[index + 1]]
 	try:
 		result = subprocess.run(
-			["sudo", "-n", "-u", BROKER_USER, ACTION, *arguments],
+			["sudo", "-n", "-u", BROKER_USER, ACTION, *argv],
 			check=False, capture_output=True, text=True, timeout=30, input=input_text,
+			stdin=subprocess.DEVNULL if input_text is None else None,
 		)
 	except subprocess.TimeoutExpired as error:
-		raise ConsoleError("远程操作等待超过 30 秒，结果尚未确认。请刷新会话状态后重试。", code="operation_timeout", status=HTTPStatus.GATEWAY_TIMEOUT) from error
+		raise ConsoleError("远程操作等待超过 30 秒，结果尚未确认。请刷新会话状态后重试。", code="operation_timeout", status=HTTPStatus.GATEWAY_TIMEOUT, request_id=request_id) from error
 	except OSError as error:
-		raise ConsoleError("无法启动远程会话服务，请联系管理员检查控制服务。", code="broker_unavailable", status=HTTPStatus.SERVICE_UNAVAILABLE) from error
+		raise ConsoleError("无法启动远程会话服务，请联系管理员检查控制服务。", code="broker_unavailable", status=HTTPStatus.BAD_GATEWAY, request_id=request_id) from error
 	if result.returncode:
 		# Only known categories cross the broker boundary: stderr can contain credentials.
 		detail = result.stderr or ""
+		for line in reversed(detail.splitlines()):
+			if line.startswith("TSUITE_ACTION_ERROR "):
+				code = line.removeprefix("TSUITE_ACTION_ERROR ")
+				if code in ACTION_ERRORS:
+					status, message = ACTION_ERRORS[code]
+					raise ConsoleError(message, code=code, status=HTTPStatus(status), request_id=request_id)
+
 		categories = (
 			("闲置设置已变化", "闲置设置已被其他管理员修改，请重新加载后保存。", "policy_conflict"),
 			("客户侧清理未确认", "客户侧清理未确认，连接尚未撤销。请确认客户在线并重试；仍失败时联系运维核查。", "cleanup_unconfirmed"),
@@ -525,9 +588,9 @@ def manager(*arguments: str, input_text: str | None = None) -> str:
 		for needle, message, code in categories:
 			if needle in detail:
 				raise ConsoleError(message, code=code, status=HTTPStatus.CONFLICT)
-		request_id = secrets.token_hex(6)
+		request_id = request_id or secrets.token_hex(6)
 		print(f"Connect diagnostic={request_id} operation={operation} exit={result.returncode}", file=sys.stderr)
-		raise ConsoleError(f"远程会话操作失败（退出码 {result.returncode}）。请联系管理员检查服务状态。诊断编号：{request_id}", code="broker_failed", status=HTTPStatus.BAD_GATEWAY, request_id=request_id)
+		raise ConsoleError(f"远程会话操作失败（退出码 {result.returncode}）。请联系管理员检查服务状态。", code="broker_failed", status=HTTPStatus.BAD_GATEWAY, request_id=request_id)
 	return result.stdout
 
 
@@ -755,6 +818,61 @@ def operator_command(public_url: str, grant: str, operator_platform: str) -> tup
 	return command, "Linux 终端", ""
 
 
+CTL_ARTIFACTS = {
+	"linux": "tsuite-ctl-linux-amd64",
+	"windows": "tsuite-ctl-windows-amd64.exe",
+	"darwin": "tsuite-ctl-darwin-arm64",
+}
+
+
+def ctl_manifest(settings: Settings) -> dict[str, str]:
+	folder = settings.ctl_artifacts
+	if folder is None or not (folder / "SHA256SUMS").is_file():
+		return {}
+	manifest = {}
+	for line in (folder / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+		match = re.fullmatch(r"([a-f0-9]{64}) [ *](\S+)", line)
+		if match:
+			digest, filename = match.groups()
+			if filename in CTL_ARTIFACTS.values() and (folder / filename).is_file():
+				manifest[filename] = digest
+	return manifest
+
+
+def ctl_operator_commands(settings: Settings, grant: str, operator_platform: str, session_id: str):
+	filename = CTL_ARTIFACTS[operator_platform]
+	manifest = ctl_manifest(settings)
+	digest = manifest.get(filename)
+	if not digest:
+		return None
+	base = settings.public_url + "/operator-ctl/"
+	if operator_platform == "windows":
+		url = (base + filename).replace("'", "''")
+		path = "$ctl=Join-Path $env:LOCALAPPDATA 'TSuiteConnect/bin/tsuite-ctl.exe'; "
+		handshake = (
+			"$ErrorActionPreference='Stop'; " + path
+			+ "New-Item -ItemType Directory -Path (Split-Path -Parent $ctl) -Force | Out-Null; "
+			+ "$tmp=$ctl+[guid]::NewGuid().ToString('N'); try { "
+			+ f"Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri '{url}' -OutFile $tmp; "
+			+ f"if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant() -ne '{digest}') {{ throw 'SHA-256 mismatch' }}; "
+			+ "Move-Item -Force -LiteralPath $tmp -Destination $ctl } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp } }; "
+			+ "'" + grant.replace("'", "''") + "' | & $ctl claim"
+		)
+		run = f"{path}& $ctl exec --resume {session_id} --command "
+	else:
+		path = 'ctl="$HOME/.local/bin/tsuite-ctl"; '
+		handshake = (
+			"(" + path + 'mkdir -p "$(dirname "$ctl")" && tmp=$(mktemp "$ctl.XXXXXXXX") || exit 1; '
+			+ """trap 'unlink "$tmp" 2>/dev/null || :' EXIT; """
+			+ "curl -fsS --proto '=https' -o \"$tmp\" " + shlex.quote(base + filename)
+			+ " && printf '%s  %s\\n' " + digest + ' "$tmp" | ' + ("shasum -a 256" if operator_platform == "darwin" else "sha256sum") + " -c - >&2"
+			+ ' && chmod 0700 "$tmp" && mv -f "$tmp" "$ctl"'
+			+ " && printf '%s\\n' " + shlex.quote(grant) + ' | "$ctl" claim)'
+		)
+		run = f'~/.local/bin/tsuite-ctl exec --resume {session_id} --command '
+	return handshake, run
+
+
 def configured_session_content(created: dict[str, Any], csrf: str, customer: str, purpose: str,
 		operator_platform: str, grant: str, public_url: str) -> str:
 	platform = str(created.get("platform", "linux"))
@@ -799,6 +917,11 @@ def configured_session_content(created: dict[str, Any], csrf: str, customer: str
 class Application:
 	def __init__(self, settings: Settings):
 		self.settings = settings
+		self.rate_lock = threading.Lock()
+		self.rate_window = 0
+		self.rate_counts = defaultdict(int)
+		self.claim_slots = threading.BoundedSemaphore(4)
+		self.login_slots = threading.BoundedSemaphore(4)
 		self.store = Store(settings.state_dir, settings.session_ttl_seconds)
 		self.store.ensure_bootstrap_admin(settings)
 
@@ -811,7 +934,7 @@ class Application:
 		start_response(f"{status.value} {status.phrase}", [*base, *headers])
 		return [body]
 
-	def json_response(self, start_response: Callable[..., Any], value: dict[str, str]) -> list[bytes]:
+	def json_response(self, start_response: Callable[..., Any], value: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> list[bytes]:
 		body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 		headers = [
 			("Content-Type", "application/json; charset=utf-8"),
@@ -821,7 +944,9 @@ class Application:
 			("X-Frame-Options", "DENY"),
 			("Referrer-Policy", "no-referrer"),
 		]
-		start_response(f"{HTTPStatus.OK.value} {HTTPStatus.OK.phrase}", headers)
+		if status == HTTPStatus.METHOD_NOT_ALLOWED:
+			headers.append(("Allow", "POST"))
+		start_response(f"{status.value} {status.phrase}", headers)
 		return [body]
 
 	def redirect(self, start_response: Callable[..., Any], location: str, headers: Iterable[tuple[str, str]] = ()) -> list[bytes]:
@@ -928,11 +1053,113 @@ class Application:
 <section><h2>客户环境与会话</h2><div id=\"session-groups\" class=\"group-list\" aria-live=\"polite\" aria-busy=\"true\"><div class=\"card loading\"><span class=\"spinner\"></span><span>正在加载会话列表…</span></div></div></section>"""
 		return self.response(start_response, HTTPStatus.OK, page("支持管理", content))
 
+	def operator_claim(self, environ, respond):
+		try:
+			try:
+				length = int(environ.get("CONTENT_LENGTH", "0"))
+				if not 0 < length <= MAX_BODY_BYTES:
+					raise ValueError
+				body = environ["wsgi.input"].read(length)
+				if len(body) != length:
+					raise ValueError
+				request = json.loads(body.decode("utf-8"))
+				if not isinstance(request, dict):
+					raise ValueError
+				for field, pattern in (
+					("id", r"[a-f0-9]{12}"), ("token", r"[A-Za-z0-9_-]{43}"),
+					("public_key", r"ssh-ed25519 [A-Za-z0-9+/=]+"),
+				):
+					value = request.get(field)
+					if not isinstance(value, str) or not re.fullmatch(pattern, value):
+						raise ValueError
+			except (ValueError, OSError) as error:
+				raise ConsoleError("授权请求无效。", code="claim_invalid_request") from error
+			if not self.rate_limit("claim", ""):
+				raise ConsoleError("请求过于频繁，请稍后再试。", code="rate_limited", status=HTTPStatus.TOO_MANY_REQUESTS)
+			if not self.claim_slots.acquire(blocking=False):
+				raise ConsoleError("授权服务繁忙，请稍后再试。", code="rate_limited", status=HTTPStatus.TOO_MANY_REQUESTS)
+			try:
+				try:
+					result = json.loads(manager("claim", input_text=json.dumps(request)))
+					if not isinstance(result, dict) or result.get("id") != request["id"]:
+						raise ValueError
+				except (TypeError, ValueError) as error:
+					raise ConsoleError("授权服务返回的数据无效。", code="broker_failed", status=HTTPStatus.BAD_GATEWAY) from error
+			finally:
+				self.claim_slots.release()
+			return self.json_response(respond, result)
+		except ConsoleError as error:
+			diagnostic = error.request_id or secrets.token_hex(6)
+			print(f"Connect diagnostic={diagnostic} operation=claim code={error.code}", file=sys.stderr)
+			return self.json_response(respond, {
+				"error": {"code": error.code, "message": str(error), "request_id": diagnostic},
+			}, error.status)
+
+	def local_password_matches(self, user, password: str) -> bool:
+		if not self.login_slots.acquire(blocking=False):
+			raise ConsoleError("登录服务繁忙，请稍后再试。", code="rate_limited", status=HTTPStatus.TOO_MANY_REQUESTS)
+		try:
+			valid = user is not None and bool(user["enabled"]) and verify_password(password, user["password_hash"])
+			if valid:
+				with self.rate_lock:
+					key = ("login", str(user["username"]).casefold()[:128])
+					self.rate_counts[key] = max(0, self.rate_counts[key] - 1)
+			return valid
+		finally:
+			self.login_slots.release()
+
+	def rate_limit(self, category: str, account: str) -> bool:
+		# One shared window for the legacy and JSON login paths. The reverse
+		# proxy address is shared and forwarded IP headers are not trusted here.
+		window = int(time.monotonic() // 60)
+		with self.rate_lock:
+			if window != self.rate_window:
+				self.rate_window = window
+				self.rate_counts.clear()
+			total = (category, "")
+			if self.rate_counts[total] >= {"login": 40, "claim": 60}[category]:
+				return False
+			self.rate_counts[total] += 1
+			if account:
+				key = (category, account.casefold()[:128])
+				if self.rate_counts[key] >= 8:
+					return False
+				self.rate_counts[key] += 1
+		return True
+
 	def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
-		self.store.cleanup()
 		path = environ.get("PATH_INFO", "/")
 		method = environ.get("REQUEST_METHOD", "GET")
+		if path == "/operator-claim":
+			if method == "POST":
+				return self.operator_claim(environ, start_response)
+			diagnostic = secrets.token_hex(6)
+			return self.json_response(start_response, {"error": {
+				"code": "method_not_allowed", "message": "授权领取使用 POST 请求。", "request_id": diagnostic,
+			}}, HTTPStatus.METHOD_NOT_ALLOWED)
 		try:
+			self.store.cleanup()
+			if path.startswith("/operator-ctl/") and method == "GET":
+				filename = path.removeprefix("/operator-ctl/")
+				manifest = ctl_manifest(self.settings)
+				if filename == "SHA256SUMS" and manifest:
+					body = "".join(f"{digest}  {name}\n" for name, digest in sorted(manifest.items())).encode()
+					return self.response(start_response, HTTPStatus.OK, body, [("Content-Type", "text/plain; charset=utf-8")])
+				if filename in manifest:
+					artifact = (self.settings.ctl_artifacts / filename).open("rb")
+					try:
+						start_response("200 OK", [
+							("Content-Type", "application/octet-stream"), ("Cache-Control", "no-store"),
+							("Content-Length", str(os.fstat(artifact.fileno()).st_size)),
+							("X-Content-Type-Options", "nosniff"),
+							("Content-Disposition", f'attachment; filename="{filename}"'),
+						])
+						return environ.get("wsgi.file_wrapper", FileWrapper)(artifact)
+					except BaseException:
+						artifact.close()
+						raise
+				return self.response(start_response, HTTPStatus.NOT_FOUND, b"Not found")
+
 			if path == "/operator-client.ps1" and method == "GET":
 				root = pathlib.Path(__file__).resolve().parent
 				if not (root / "tsuite_connect_windows.ps1").is_file():
@@ -956,13 +1183,6 @@ class Application:
 				body = ("CLIENT_SOURCE = " + repr(source) + "\nACTIVITY_SOURCE = " + repr(activity) + "\n" + source).encode()
 				start_response("200 OK", [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")])
 				return [body]
-			if path == "/operator-claim" and method == "POST":
-				length = int(environ.get("CONTENT_LENGTH", "0"))
-				if not 0 < length <= MAX_BODY_BYTES:
-					raise ConsoleError("授权请求大小无效")
-				body = environ["wsgi.input"].read(length).decode("utf-8")
-				result = json.loads(manager("claim", input_text=body))
-				return self.json_response(start_response, result)
 			if path == "/login" and method == "GET":
 				state, verifier = self.store.new_oauth_state()
 				query = urllib.parse.urlencode({"client_id": self.settings.client_id, "redirect_uri": self.settings.callback_url, "scope": "read:org", "state": state, "code_challenge": code_challenge(verifier), "code_challenge_method": "S256"})
@@ -970,11 +1190,10 @@ class Application:
 				return self.redirect(start_response, f"https://github.com/login/oauth/authorize?{query}", [("Set-Cookie", oauth_cookie)])
 			if path == "/login/local" and method == "POST":
 				form = form_data(environ)
+				if not self.rate_limit("login", form.get("username", "")):
+					raise ConsoleError("请求过于频繁，请稍后再试。", code="rate_limited", status=HTTPStatus.TOO_MANY_REQUESTS)
 				user = self.store.local_user(form.get("username", ""))
-				if not (
-					user is not None and bool(user["enabled"])
-					and verify_password(form.get("password", ""), str(user["password_hash"]))
-				):
+				if not self.local_password_matches(user, form.get("password", "")):
 					return self.response(
 						start_response, HTTPStatus.UNAUTHORIZED,
 						page("登录", login_content(True, "账号或密码不正确")),
@@ -996,8 +1215,7 @@ class Application:
 						start_response, HTTPStatus.UNAUTHORIZED,
 						page("身份验证", totp_content("动态验证码不正确或已过期")),
 					)
-				self.store.consume_local_login_challenge(challenge_id)
-				session_id, _ = self.store.new_session(str(user["username"]), str(user["display_name"]), bool(user["is_admin"]), "local")
+				session_id = self.store.complete_local_login(challenge_id, user)
 				session_cookie = f"tsuite_connect_session={session_id}; Path=/connect; Secure; HttpOnly; SameSite=Lax; Max-Age={self.settings.session_ttl_seconds}"
 				clear = "tsuite_connect_local=; Path=/connect/login/local/totp; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
 				return self.redirect(start_response, "/connect/", [("Set-Cookie", session_cookie), ("Set-Cookie", clear)])
@@ -1046,7 +1264,7 @@ class Application:
 				if not verify_totp(str(invite["totp_secret"]), form.get("totp", "")):
 					self.store.fail_local_user_invite(token)
 					return self.response(start_response, HTTPStatus.BAD_REQUEST, page("绑定动态验证码", invite_totp_content(token, str(invite["username"]), str(invite["totp_secret"]), "动态验证码不正确，请检查手机时间后重试")))
-				self.store.activate_local_user_invite(token)
+				self.store.activate_local_user_invite(token, invite["totp_secret"])
 				content = '<section class="card" style="max-width:520px;margin:80px auto;text-align:center"><h1>账号已启用</h1><p>密码和动态验证码绑定成功，现在可以登录远程连接工作台。</p><a class="button" href="/connect/">前往登录</a></section>'
 				return self.response(start_response, HTTPStatus.OK, page("账号已启用", content))
 			session_id, session = self.require_session(environ)
@@ -1212,8 +1430,6 @@ class Application:
 							f'<input type="hidden" name="csrf" value="{html.escape(str(session["csrf"]))}">'
 							'<button type="submit" class="danger">关闭会话</button></form>'
 						)
-					elif status == "revoking":
-						action_note = "会话正在关闭，请稍后刷新状态。"
 					elif status in {"closed", "expired"}:
 						action_note = "该会话已经结束，不会再接受客户连接。"
 					detail_actions = (
@@ -1238,6 +1454,36 @@ class QuietHandler(WSGIRequestHandler):
 		return
 
 
+class BoundedServer(ThreadingMixIn, WSGIServer):
+	daemon_threads = True
+
+	def __init__(self, *args, **kwargs):
+		self.workers = threading.BoundedSemaphore(24)
+		super().__init__(*args, **kwargs)
+
+	def process_request(self, request, address):
+		request.settimeout(35)
+		if not self.workers.acquire(blocking=False):
+			try:
+				request.settimeout(0.1)
+				request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			except OSError:
+				pass
+			self.shutdown_request(request)
+			return
+		try:
+			super().process_request(request, address)
+		except BaseException:
+			self.workers.release()
+			raise
+
+	def process_request_thread(self, request, address):
+		try:
+			super().process_request_thread(request, address)
+		finally:
+			self.workers.release()
+
+
 def main() -> int:
 	config_path = pathlib.Path(os.environ.get("TSUITE_SUPPORT_CONSOLE_CONFIG", "/etc/tsuite-connect-console/config.json"))
 	settings = Settings.load(config_path)
@@ -1245,7 +1491,7 @@ def main() -> int:
 	application = WebApplication(Application(settings), sys.modules[__name__])
 	with contextlib.suppress(ConsoleError):
 		manager("list")
-	with make_server(settings.listen_host, settings.listen_port, application, handler_class=QuietHandler) as server:
+	with make_server(settings.listen_host, settings.listen_port, application, server_class=BoundedServer, handler_class=QuietHandler) as server:
 		server.serve_forever()
 	return 0
 

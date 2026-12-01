@@ -150,6 +150,8 @@ value = {
 }
 if "session_ttl_seconds" in existing:
     value["session_ttl_seconds"] = existing["session_ttl_seconds"]
+if existing.get("ctl_artifacts"):
+    value["ctl_artifacts"] = existing["ctl_artifacts"]
 if existing.get("github_callback_url"):
     value["github_callback_url"] = existing["github_callback_url"]
 if allowed_team:
@@ -208,7 +210,7 @@ UMask=0077
 WantedBy=multi-user.target
 EOF
 
-# 该服务只通过精确 sudoers 规则调用 broker；它不能读取 broker 私钥，也不能调用 ssh/run/force-close。
+# 该服务只通过精确 sudoers 规则调用 broker；它不能读取 broker 私钥，也不能调用 ssh/run。
 sudo -n -u "$BROKER_USER" /usr/local/bin/tsuite-connect-console-action self-test >/dev/null || \
 	die "支持会话 broker 自检失败"
 

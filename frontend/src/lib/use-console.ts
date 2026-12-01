@@ -8,7 +8,7 @@ import type {
   Detail,
   Failure,
   Invite,
-  Platform,
+  OperatorPlatform,
   PlatformField,
   Session,
   SessionPolicy,
@@ -23,6 +23,7 @@ export function useConsole() {
   const [error, setError] = useState<Failure | null>(null)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
+  const mutationRevision = useRef(0)
   const [loading, setLoading] = useState(false)
   const [sessions, setSessions] = useState<Session[]>([])
   const [users, setUsers] = useState<Account[]>([])
@@ -34,19 +35,28 @@ export function useConsole() {
   const routeSequence = useRef(0)
   const pendingRead = useRef<number | null>(null)
   const routePath = useRef(path)
+  const [commandDetail, setCommandDetail] = useState<Detail | null>(null)
   const [selected, setSelected] = useState<Detail | null>(null)
   const [commands, setCommands] = useState<Commands | null>(null)
-  const [platformPending, setPlatformPending] = useState<Partial<Record<PlatformField, Platform>>>(
+  const [platformPending, setPlatformPending] = useState<Partial<Record<PlatformField, OperatorPlatform>>>(
     {},
   )
-  const platformQueue = useRef<{ field: PlatformField; value: Platform }[]>([])
+  const platformQueue = useRef<{ field: PlatformField; value: OperatorPlatform }[]>([])
   const switchingPlatforms = useRef(false)
   const [invite, setInvite] = useState<Invite | null>(null)
   const [inviteUrl, setInviteUrl] = useState('')
   const [token, setToken] = useState(() => new URLSearchParams(location.search).get('token') || '')
   const [authStep, setAuthStep] = useState('password')
-  const [newOpen, setNewOpen] = useState(false)
-  const [closeTarget, setCloseTarget] = useState<Session | null>(null)
+  const [newOpen, updateNewOpen] = useState(false)
+  const [closeTarget, updateCloseTarget] = useState<Session | null>(null)
+  const setNewOpen = useCallback((open: boolean) => {
+    updateNewOpen(open)
+    if (!open) setError(null)
+  }, [])
+  const setCloseTarget = useCallback((target: Session | null) => {
+    updateCloseTarget(target)
+    setError(null)
+  }, [])
   const [lastUpdated, setLastUpdated] = useState('')
   const updateConfig = useCallback((value: Config | null) => {
     configRef.current = value
@@ -97,12 +107,13 @@ export function useConsole() {
         throw failure
       }
     },
-    [updateConfig],
+    [updateConfig, setNewOpen, setCloseTarget],
   )
 
   const perform = useCallback(async (action: () => Promise<void>) => {
     if (busyRef.current) return false
     busyRef.current = true
+    mutationRevision.current += 1
     setBusy(true)
     setError(null)
     try {
@@ -120,9 +131,9 @@ export function useConsole() {
   // Route reads never hold the mutation lock or delay navigation. Responses from
   // an abandoned route (or a previous identity) cannot update the active screen.
   const loadRoute = useCallback(
-    async (silent = false) => {
+    async (silent = false, replacePending = false) => {
       if (path !== '/invite' && (!configRef.current?.user || commands)) return
-      if (pendingRead.current === routeSequence.current) return
+      if (!replacePending && pendingRead.current === routeSequence.current) return
       const sequence = ++routeSequence.current
       pendingRead.current = sequence
       const identity = configRef.current?.user
@@ -234,6 +245,36 @@ export function useConsole() {
     return () => clearInterval(poll)
   }, [config?.user, view, newOpen, closeTarget, refresh])
 
+  const commandID = commands?.id
+  useEffect(() => {
+    setCommandDetail(null)
+    if (!commandID) return
+    let active = true
+    let running = false
+    const poll = async () => {
+      if (!active || running || document.hidden || busyRef.current) return
+      running = true
+      const revision = mutationRevision.current
+      try {
+        const detail = await request<Detail>('/api/session/' + commandID)
+        if (active && !busyRef.current && revision === mutationRevision.current) {
+          setCommandDetail(detail)
+          if (detail.status !== 'issued') {
+            setCommands((current) => current?.id === commandID && !current.customer_locked
+              ? { ...current, customer_locked: true } : current)
+          }
+        }
+      } catch (failure) {
+        if (active && !busyRef.current && revision === mutationRevision.current) setError(failure as Failure)
+      } finally {
+        running = false
+      }
+    }
+    const first = setTimeout(() => void poll(), 0)
+    const timer = setInterval(() => void poll(), 15000)
+    return () => { active = false; clearTimeout(first); clearInterval(timer) }
+  }, [commandID, request])
+
   async function login(credentials: { username: string; password: string; totp: string }) {
     return perform(async () => {
       const value = await request<{ step: string }>(
@@ -292,10 +333,11 @@ export function useConsole() {
       })
     })
   }
-  async function switchPlatform(field: PlatformField, value: Platform) {
+  async function switchPlatform(field: PlatformField, value: OperatorPlatform) {
     if (
       !commands ||
       commands[field] === value ||
+      (field === 'platform' && commands.customer_locked) ||
       platformQueue.current.some((job) => job.field === field)
     )
       return
@@ -311,11 +353,18 @@ export function useConsole() {
         let current = commands
         while (platformQueue.current.length) {
           const job = platformQueue.current[0]
-          current = await request<Commands>(`/api/session/${current.id}/platform`, {
-            ...current,
-            current_platform: current.platform,
-            [job.field]: job.value,
-          })
+          try {
+            current = await request<Commands>(`/api/session/${current.id}/platform`, {
+              ...current,
+              current_platform: current.platform,
+              [job.field]: job.value,
+            })
+          } catch (failure) {
+            if ((failure as Failure).code === 'platform_locked') {
+              setCommands((latest) => latest?.id === current.id ? { ...latest, customer_locked: true } : latest)
+            }
+            throw failure
+          }
           await transition(() => setCommands(current))
           platformQueue.current.shift()
           setPlatformPending((pending) => {
@@ -341,16 +390,35 @@ export function useConsole() {
       setPlatformPending({})
     }
   }
-  async function closeSession() {
+  async function closeSession(forceReason?: string) {
     if (!closeTarget) return
+    const target = closeTarget.id
     const success = await perform(async () => {
-      await request(`/api/session/${closeTarget.id}/close`, {})
+      await request('/api/session/' + target + '/close', forceReason === undefined ? {} : { force: 'true', reason: forceReason })
+      routeSequence.current += 1
       setCloseTarget(null)
       setCommands(null)
-      if (path.startsWith('/session/'))
-        setSelected(await request<Detail>(`/api/session/${closeTarget.id}`))
+      if (path === '/session/' + target) {
+        setSelected((current) => current?.id === target ? { ...current, status: 'closed' } : current)
+      }
     })
-    if (success && view === 'dashboard') await refresh()
+    if (success && (view === 'dashboard' || view === 'detail')) await loadRoute(true, true)
+  }
+  async function reissueGrant(detail: Detail) {
+    if (!detail.can_reissue || detail.grant_generation === undefined) return
+    const existing = commands
+    await perform(async () => {
+      const value = await request<Commands>('/api/session/' + detail.id + '/reissue-grant', {
+        expected_generation: detail.grant_generation,
+        operator_platform: existing?.operator_platform || 'linux',
+      })
+      setCommandDetail({ ...detail, grant_status: 'pending', grant_generation: value.grant_generation })
+      setCommands({
+        ...value,
+        customer_command: existing?.customer_command || '',
+        customer_locked: detail.status !== 'issued' || !existing?.customer_command,
+      })
+    })
   }
   async function submitInvite(data: { password: string; confirm_password: string; totp: string }) {
     if (!invite) return false
@@ -402,6 +470,8 @@ export function useConsole() {
     usersLoaded,
     selected,
     commands,
+    commandDetail,
+    ctlArtifacts: config?.ctl_artifacts,
     platformPending,
     invite,
     inviteUrl,
@@ -420,6 +490,7 @@ export function useConsole() {
     createSession,
     switchPlatform,
     closeSession,
+    reissueGrant,
     submitInvite,
     inviteUser,
     userAction,

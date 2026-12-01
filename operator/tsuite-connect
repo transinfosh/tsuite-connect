@@ -56,7 +56,8 @@ def read_json(path: pathlib.Path) -> dict[str, Any]:
 
 
 def run(args: list[str], *, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-	return subprocess.run(args, input=input_text, text=True, check=check, capture_output=True)
+	return subprocess.run(args, input=input_text, stdin=subprocess.DEVNULL if input_text is None else None,
+		text=True, check=check, capture_output=True)
 
 
 def ssh_admin(config: dict[str, Any], remote_args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -253,7 +254,7 @@ def close(args: argparse.Namespace) -> None:
 				cleanup = subprocess.run(
 					[*ssh_args, windows_cleanup(args.session_id)] if remote.get("platform") == "windows" else
 					[*ssh_args, "sudo", "-n", "/usr/local/sbin/tsuite-support-client", "close"],
-					check=False, capture_output=True, text=True,
+					check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL,
 				)
 				# Cleanup intentionally drops this SSH path. The acknowledgement is
 				# authoritative even when ssh subsequently exits for connection loss.

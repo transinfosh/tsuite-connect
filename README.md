@@ -81,8 +81,10 @@ Host Key 和专用 bridge key 调用堡垒机，bridge key 不能获得普通 Sh
 浏览器终端；客户仍只需执行页面给出的那一条命令。
 
 页面的支持用途可选；填写后保留在会话详情中。已认证 GitHub 登录名仍作为创建人写入堡垒机会话。控制机专用 broker 会为
-每个会话生成独立 operator key；Web 服务既不能读取私钥，也没有 ssh/run/force-close 权限。页面关闭
-已接入会话时，broker 必须先通过客户通道确认本地清理已调度，之后才撤销堡垒机连接。
+每个会话生成独立 operator key。Web 服务不读取私钥，sudoers 不授予 `ssh` 或 `run`。
+正常关闭已接入会话时，broker 先确认客户侧清理已调度，再撤销堡垒机连接。需要强制关闭时填写原因。
+管理员可以强关在线会话；普通操作员只有在 Edge 持锁复查并确认隧道离线时可以强关。强关可能留下客户侧
+配置，Edge 记录关闭身份、原因及恢复/强关尝试，并保留最初的关闭记录。
 
 升级说明：会话管理器的 `create` 仍强制要求 `--created-by`，`--purpose` 可省略，缺省保存为空字符串。
 页面、bridge、broker 和 CLI 的用途校验同步放宽，填写时仍限制为最多 200 个可见字符；关闭原因仍必填。
@@ -153,6 +155,42 @@ Linux 与 Windows 支持端都将最新确认期限原子保存到本地会话�
 网络不可用时按最后确认期限清理，不自行续期；支持机休眠或进程退出会延迟本机文件删除，
 但服务端到期/撤销仍生效。如已领取授权而客户没有接入，授权随客户领取窗口结束。
 
+### Go 控制端
+
+配置好发布制品后，控制台按控制机系统生成校验 SHA-256 并领取授权的一行命令。Linux amd64、
+Windows amd64 和 macOS arm64 各使用一个原生二进制，无需安装 OpenSSH Client、Python 或 PowerShell
+运行时来维持连接。Windows 下载命令可在 PowerShell 中运行。未部署对应制品时，Linux 和 Windows
+继续使用下述脚本客户端。
+
+```sh
+# 操作端授权 JSON 只传给 claim，例如从私有文件读取。
+tsuite-ctl claim < grant.json
+tsuite-ctl status --resume 012345abcdef
+tsuite-ctl exec --resume 012345abcdef --wait-timeout 5m --command 'hostname'
+cat data.json | tsuite-ctl exec --resume 012345abcdef --command 'cat'
+tsuite-ctl shell --resume 012345abcdef
+tsuite-ctl close --resume 012345abcdef
+```
+
+仅有一份本地凭据时可以省略 `--resume`。等待进度写入 stderr，exec 的 stdout 及退出码来自远端；
+等候超时保留已有凭据。已接入会话须先由客户端确认清理已调度，自关只撤销证书绑定的会话。
+客户侧未确认时使用 Web 控制台检查状态，必要时提交带原因的强关。Edge 无法确认关闭结果时保留本地凭据。
+
+会话创建者和管理员可以在详情中为尚未过期、支持便携操作端的会话重签 15 分钟内有效的一次性操作端授权。
+仅替换旧的未领取授权。已签发证书沿用当前会话的信任和期限，旧设备在会话关闭前仍可访问。
+重签不变更客户接入命令，也不会重启在线隧道。对领取失败，控制端显示错误码及诊断编号。
+
+发布时在 `operator/ctl` 使用 `CGO_ENABLED=0 go build -trimpath` 构建下列目标，按固定文件名保存，
+并以 `sha256sum tsuite-ctl-*` 生成同批制品的 `SHA256SUMS`。将制品和清单放入只有管理员可写的版本目录，
+在控制台 `/etc/tsuite-connect-console/config.json` 中设置 `ctl_artifacts` 为该目录的绝对路径，再按运维手册
+重启控制台。下载位于 `/connect/operator-ctl/<文件名>`，同路径下的 `SHA256SUMS` 提供核对。
+
+| GOOS / GOARCH | 制品 |
+| --- | --- |
+| linux / amd64 | `tsuite-ctl-linux-amd64` |
+| windows / amd64 | `tsuite-ctl-windows-amd64.exe` |
+| darwin / arm64 | `tsuite-ctl-darwin-arm64` |
+
 ### 原生 Windows PowerShell / OpenSSH 支持机
 
 在会话命令页将“支持机操作系统”选为 **Windows（原生 PowerShell / OpenSSH）**，在支持机执行生成的
@@ -207,7 +245,7 @@ ConPTY、证书经 Edge 登录、持续输入续期与关闭清理验收；发�
 已接入会话不补发支持授权、不改客户信任；升级后新建会话才启用此功能。需要同步更新 Edge
 manager/bridge/受限 Shell、Linux/Windows bootstrap/续期程序、控制机 broker/页面及精确 sudoers
 中的 `claim` 与 `set-platform` 动作。`set-platform` 只允许尚未接入的会话更新被控机系统并重写
-客户脚本；页面仍不能读取私钥或执行 ssh/run/force-close。
+客户脚本；页面不能读取私钥或直接执行 ssh/run。
 
 创建流程直接使用 `platform=linux` 并一次返回两端命令，不再创建 `pending` 中间态；CLI、bridge 与 broker
 均在创建资源前拒绝新的 `pending` 请求。旧版已持久化的 `pending` 会话仍可通过 `set-platform` 选定系统，
@@ -336,13 +374,13 @@ tsuite-connect create zj-mes --platform windows --purpose "Windows Server 维护
 更早的 Windows Server、较早的 Windows 10、域控制器和 32 位 PowerShell 不支持。客户机需要可用的
 LocalAccounts、ScheduledTasks 模块及出站 HTTPS/堡垒机 SSH 访问。
 
-- Windows Server 2019+、Windows 10/11 使用微软随系统维护的 OpenSSH Features on Demand；缺少 Server
-  或 Client 时自动安装。安装需要 Windows Update/WSUS 能提供对应功能包。
-- Windows Server 2016 使用由 edge HTTPS 下发的固定 Win64 OpenSSH 兼容运行时。堡垒机安装时固定版本、
-  下载来源和 SHA-256；客户机再次校验 SHA-256 后解压到受限运行时目录，不注册系统服务、不开放 22 端口。
+- 支持的 64 位 Windows 先复用受信任位置中成套的现有 OpenSSH。缺少组件时，优先使用 Edge HTTPS
+  下发的固定 Win64 ZIP。客户机校验 SHA-256，再将文件发布到受限运行时目录，保留现有系统服务和防火墙。
+- 只有没有配置固定 ZIP 时，支持 Features on Demand 的系统才尝试 Windows Update/WSUS。配置不完整、
+  下载失败或摘要不匹配时会直接报错。Server 2016 需要现有安装或固定 ZIP。
 - 兼容运行时中的厂商二进制对本地用户仅授予读取和执行权限，以便 Server 2016 的受限预认证子进程加载；
   只有 SYSTEM 和 Administrators 可以修改。会话密钥、配置、状态和日志仍仅允许 SYSTEM 和 Administrators 访问。
-- 当前 Server 2016 兼容运行时固定为 Win32-OpenSSH `9.8.3.0p2-Preview`。它只用于本项目隔离的回环
+- 当前固定 ZIP 使用 Win32-OpenSSH `9.8.3.0p2-Preview`。它只用于本项目隔离的回环
   `sshd`，上线前仍必须完成 Server 2016 真实端到端验证；更新版本也必须先验证并更新哈希。
 
 脚本始终使用同一目录中的 `ssh.exe`、`sshd.exe`、`ssh-keygen.exe` 和 `sftp-server.exe`，不依赖 PATH，

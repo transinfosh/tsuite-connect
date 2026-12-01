@@ -32,15 +32,12 @@ function Assert-SupportedWindowsHost {
     if ($computerSystem.DomainRole -in @(4, 5)) {
         throw 'TSuite support does not run on Windows domain controllers.'
     }
-    return @{
-        operating_system = $operatingSystem
-        use_compatibility_openssh = ($operatingSystem.ProductType -eq 3 -and $build -lt 17763)
-    }
+    return ($operatingSystem.ProductType -eq 3 -and $build -lt 17763)
 }
 
 $account = Get-SupportExecutorAccount
 Write-Host ("Support access will use Windows account {0}; closing this session keeps the account and its user profile." -f $account.ops_user)
-$windowsHost = Assert-SupportedWindowsHost
+$requiresCompatibility = Assert-SupportedWindowsHost
 Assert-SessionId $configuration.session_id
 if ($configuration.bastion_host -cnotmatch '^[a-zA-Z0-9.-]+$' -or
     $configuration.bastion_port -lt 1 -or $configuration.bastion_port -gt 65535) {
@@ -90,40 +87,31 @@ function Get-CompatibilityOpenSshBinaries {
     if ($configuration.windows_openssh_url -cnotmatch '^https://[a-zA-Z0-9.-]+(?:/[A-Za-z0-9._~!$&''()*+,;=:@%/-]+)+$' -or
         $configuration.windows_openssh_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
         $configuration.windows_openssh_version -cnotmatch '^[A-Za-z0-9._-]{1,40}$') {
-        throw 'Windows Server 2016 requires a configured, pinned OpenSSH compatibility package.'
+        throw 'OpenSSH ZIP configuration must specify an HTTPS URL, a version, and a SHA-256 digest.'
     }
     $runtimeRoot = Join-Path $env:ProgramData 'TSuiteSupportRuntime'
-    if (-not (Test-Path -LiteralPath $runtimeRoot)) { New-PrivateDirectory $runtimeRoot }
-    # OpenSSH 9.8 launches a restricted pre-authentication sshd-session child.
-    # Server 2016 must be able to load the signed runtime in that token, while
-    # only SYSTEM and Administrators retain write access.
-    Set-OpenSshRuntimePermissions $runtimeRoot $false
-    Assert-OpenSshRuntimePermissions $runtimeRoot
     $version = [string]$configuration.windows_openssh_version
     $target = Join-Path $runtimeRoot ("OpenSSH-" + $version)
     $marker = Join-Path $target 'package.sha256'
-    if (Test-Path -LiteralPath $target) {
-        Set-OpenSshRuntimePermissions $target $true
-        Assert-OpenSshRuntimePermissions $target
-        if (-not (Test-Path -LiteralPath $marker -PathType Leaf) -or
-            (Get-Content -LiteralPath $marker -Raw).Trim() -cne $configuration.windows_openssh_sha256) {
-            throw "Existing OpenSSH compatibility runtime failed integrity metadata validation: $target"
-        }
-        return Assert-OpenSshBinaries $target
-    }
-
     $runtimeMutex = New-Object Threading.Mutex($false, 'Global\TSuiteSupport-OpenSSHRuntime')
     $runtimeLockAcquired = $false
     try {
         try { $runtimeLockAcquired = $runtimeMutex.WaitOne(300000) }
         catch [Threading.AbandonedMutexException] { $runtimeLockAcquired = $true }
         if (-not $runtimeLockAcquired) { throw 'Timed out waiting for another OpenSSH compatibility installation.' }
+        if (-not (Test-Path -LiteralPath $runtimeRoot)) {
+            New-PrivateDirectory $runtimeRoot
+            Set-OpenSshRuntimePermissions $runtimeRoot $false
+        }
+        Assert-OpenSshRuntimePermissions $runtimeRoot
         if (Test-Path -LiteralPath $target) {
-            Set-OpenSshRuntimePermissions $target $true
             Assert-OpenSshRuntimePermissions $target
+            foreach ($entry in Get-ChildItem -LiteralPath $target -Force -Recurse) {
+                Assert-OpenSshRuntimePermissions $entry.FullName $true
+            }
             if (-not (Test-Path -LiteralPath $marker -PathType Leaf) -or
                 (Get-Content -LiteralPath $marker -Raw).Trim() -cne $configuration.windows_openssh_sha256) {
-                throw "Existing OpenSSH compatibility runtime failed integrity metadata validation: $target"
+                throw "Existing OpenSSH runtime failed integrity metadata validation: $target"
             }
             return Assert-OpenSshBinaries $target
         }
@@ -132,32 +120,23 @@ function Get-CompatibilityOpenSshBinaries {
         $archive = Join-Path $runtimeRoot ('download-' + [guid]::NewGuid().ToString('N') + '.zip')
         New-PrivateDirectory $staging
         try {
-            Write-Host "Installing pinned OpenSSH $version compatibility runtime for Windows Server 2016..."
+            Write-Host "Installing pinned OpenSSH $version runtime..."
             $web = New-Object Net.WebClient
             try { $web.DownloadFile([string]$configuration.windows_openssh_url, $archive) }
             finally { $web.Dispose() }
             $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -cne $configuration.windows_openssh_sha256) {
-                throw 'Downloaded OpenSSH compatibility package failed SHA-256 validation.'
+                throw 'Downloaded OpenSSH package failed SHA-256 validation.'
             }
             Expand-Archive -LiteralPath $archive -DestinationPath $staging
             $servers = @(Get-ChildItem -LiteralPath $staging -Filter 'sshd.exe' -File -Recurse)
-            if ($servers.Count -ne 1) { throw 'OpenSSH compatibility package layout is invalid.' }
+            if ($servers.Count -ne 1) { throw 'OpenSSH package layout is invalid.' }
             $source = $servers[0].Directory.FullName
             [void](Assert-OpenSshBinaries $source)
-            New-PrivateDirectory $target
-            try {
-                Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
-                    Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force
-                }
-                [void](Assert-OpenSshBinaries $target)
-                Write-Utf8 $marker ([string]$configuration.windows_openssh_sha256)
-                Set-OpenSshRuntimePermissions $target $true
-                Assert-OpenSshRuntimePermissions $target
-            } catch {
-                if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-                throw
-            }
+            Write-Utf8 (Join-Path $source 'package.sha256') ([string]$configuration.windows_openssh_sha256)
+            Set-OpenSshRuntimePermissions $source $true
+            Assert-OpenSshRuntimePermissions $source
+            [IO.Directory]::Move($source, $target)
         } finally {
             if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
             if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
@@ -169,32 +148,123 @@ function Get-CompatibilityOpenSshBinaries {
     return Assert-OpenSshBinaries $target
 }
 
-function Get-OpenSshBinaries([bool]$UseCompatibilityRuntime) {
-    if ($UseCompatibilityRuntime) { return Get-CompatibilityOpenSshBinaries }
-    $sshd = Get-OpenSshServicePath
-    $directory = if ($sshd) { Split-Path -Parent $sshd } else { $null }
-    $needsClient = -not $directory -or -not (Test-Path -LiteralPath (Join-Path $directory 'ssh.exe') -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $directory 'ssh-keygen.exe') -PathType Leaf)
-    $firewallRuleExisted = [bool](Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)
-    $installedServer = $false
-    if (-not $sshd -or $needsClient) {
-        # Supported modern Windows releases distribute OpenSSH as Features on
-        # Demand. Use the OS-serviced package rather than replacing it.
-        try {
-            if (-not $sshd) {
-                Install-OpenSshCapability 'OpenSSH.Server~~~~0.0.1.0'
-                $installedServer = $true
-            }
-            if ($needsClient) { Install-OpenSshCapability 'OpenSSH.Client~~~~0.0.1.0' }
-            if ($installedServer) { Disable-NewOpenSshFirewallRule $firewallRuleExisted }
-        } catch {
-            throw "Could not install Windows OpenSSH automatically. Configure Windows Update/WSUS Features on Demand, then retry: $($_.Exception.Message)"
+function Test-TrustedOpenSshPermissions([string]$Path) {
+    $trusted = @('S-1-5-18', 'S-1-5-32-544')
+    $installer = [Security.Principal.NTAccount]::new('NT SERVICE', 'TrustedInstaller')
+    try { $trusted += $installer.Translate([Security.Principal.SecurityIdentifier]).Value }
+    catch [Security.Principal.IdentityNotMappedException] {}
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { return $false }
+    $write = [Security.AccessControl.FileSystemRights]::Write -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $write) -ne 0 -and
+            $rule.IdentityReference.Value -notin $trusted -and
+            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) {
+            return $false
         }
-        $sshd = Get-OpenSshServicePath
     }
-    if (-not $sshd) { throw 'OpenSSH Server was installed but the sshd service was not registered.' }
+    return $true
+}
 
-    return Assert-OpenSshBinaries (Split-Path -Parent $sshd)
+function Find-InstalledOpenSshBinaries {
+    $sshd = Get-OpenSshServicePath
+    $systemDirectory = Join-Path $env:SystemRoot 'System32/OpenSSH'
+    $programDirectory = Join-Path $env:ProgramFiles 'OpenSSH'
+    $candidates = @($systemDirectory, $programDirectory, (Join-Path $env:ProgramFiles 'OpenSSH-Win64'))
+    if ($sshd) {
+        $serviceDirectory = [IO.Path]::GetFullPath((Split-Path -Parent $sshd))
+        $programPrefix = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') + '\'
+        if ($serviceDirectory.StartsWith($programPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $serviceDirectory -ieq $systemDirectory) {
+            $candidates = @($serviceDirectory) + $candidates
+        }
+    }
+    foreach ($directory in $candidates | Select-Object -Unique) {
+        $complete = $true
+        foreach ($name in @('sshd.exe', 'ssh.exe', 'ssh-keygen.exe', 'sftp-server.exe')) {
+            $item = Get-Item -LiteralPath (Join-Path $directory $name) -ErrorAction SilentlyContinue
+            if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $complete = $false
+                break
+            }
+        }
+        if ($complete -and (Test-TrustedOpenSshPermissions $directory)) {
+            $item = Get-Item -LiteralPath $directory
+            while ($item) {
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    $complete = $false
+                    break
+                }
+                if ($item.FullName -in @($env:ProgramFiles, $env:SystemRoot)) { break }
+                if (-not (Test-TrustedOpenSshPermissions $item.FullName)) {
+                    $complete = $false
+                    break
+                }
+                $item = $item.Parent
+            }
+            if (-not $complete) { continue }
+            foreach ($executable in Get-ChildItem -LiteralPath $directory -File) {
+                if ($executable.Extension -notin @('.exe', '.dll')) { continue }
+                if (($executable.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    -not (Test-TrustedOpenSshPermissions $executable.FullName)) {
+                    $complete = $false
+                    break
+                }
+            }
+            if ($complete) { return Assert-OpenSshBinaries $directory }
+        }
+    }
+    return $null
+}
+
+function Get-OpenSshBinaries([bool]$RequiresCompatibility) {
+    $existing = Find-InstalledOpenSshBinaries
+    if ($existing) { return $existing }
+    if ($configuration.windows_openssh_url -or $configuration.windows_openssh_version -or $configuration.windows_openssh_sha256) {
+        return Get-CompatibilityOpenSshBinaries
+    }
+    if ($RequiresCompatibility) {
+        throw 'Windows Server 2016 requires an existing OpenSSH installation or a configured, pinned OpenSSH package.'
+    }
+    $firewallRuleExisted = [bool](Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)
+    try {
+        Install-OpenSshCapability 'OpenSSH.Server~~~~0.0.1.0'
+        Disable-NewOpenSshFirewallRule $firewallRuleExisted
+        Install-OpenSshCapability 'OpenSSH.Client~~~~0.0.1.0'
+    } catch {
+        throw "Could not install Windows OpenSSH through Features on Demand. Configure a pinned ZIP or Windows Update/WSUS: $($_.Exception.Message)"
+    }
+    $installed = Find-InstalledOpenSshBinaries
+    if (-not $installed) { throw 'Windows OpenSSH capability did not provide all four required executables.' }
+    return $installed
+}
+
+function Get-OpenSshSourcePenaltySupport([string]$SshPath) {
+    $start = [Diagnostics.ProcessStartInfo]::new($SshPath, '-V')
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(5000)) {
+            $process.Kill()
+            throw 'OpenSSH version probe timed out.'
+        }
+        $output = $process.StandardError.ReadToEnd() + $process.StandardOutput.ReadToEnd()
+        if ($process.ExitCode -ne 0 -or $output -notmatch 'OpenSSH(?:_for_Windows)?_(\d{1,3})\.(\d{1,3})') {
+            throw 'Could not identify the OpenSSH version.'
+        }
+        return ([version]::new([int]$Matches[1], [int]$Matches[2]) -ge [version]'9.8')
+    } finally {
+        $process.Dispose()
+    }
 }
 
 function New-OpenSshTestKey([string]$KeygenPath, [string]$Path) {
@@ -278,11 +348,12 @@ function Stop-SessionSshdForDiagnostics([string]$Id, [string]$SshdPath, [string]
     throw 'Could not stop the session SSH listener before collecting diagnostics.'
 }
 
-$openSsh = Get-OpenSshBinaries ([bool]$windowsHost.use_compatibility_openssh)
+$openSsh = Get-OpenSshBinaries $requiresCompatibility
 $sshdPath = $openSsh.sshd
 $sshPath = $openSsh.ssh
 $keygenPath = $openSsh.keygen
 $sftpPath = $openSsh.sftp
+$hasSourcePenalties = Get-OpenSshSourcePenaltySupport $sshPath
 
 function Invoke-Enrollment([ValidateSet('enroll')][string]$Action, $Request) {
     $json = $Request | ConvertTo-Json -Compress
@@ -408,7 +479,7 @@ try {
         }
         # Isolated sshd: no shared administrators_authorized_keys or changes to the existing sshd service.
         $sshDirectoryPath = $directory.Replace('\', '/')
-        $sshdRuntimeOptions = Get-WindowsSshdRuntimeOptions ([bool]$windowsHost.use_compatibility_openssh) $sshDirectoryPath
+        $sshdRuntimeOptions = Get-WindowsSshdRuntimeOptions $hasSourcePenalties $sshDirectoryPath
         $sshdConfiguration = @"
     ListenAddress 127.0.0.1
     Port $localPort
@@ -448,7 +519,7 @@ try {
             catch { Write-Warning ('Could not save startup diagnostics: ' + $_.Exception.Message) }
             throw 'The temporary SSH listener failed to start. See the startup diagnostics above.'
         }
-        if ([bool]$windowsHost.use_compatibility_openssh) { Start-Sleep -Seconds 2 }
+        if ($hasSourcePenalties) { Start-Sleep -Seconds 2 }
         try {
             Test-LocalSshAuthentication $sshPath $keygenPath $directory $sshUser $localPort $id
         } catch {

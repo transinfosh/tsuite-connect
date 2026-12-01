@@ -8,6 +8,7 @@ on:
       - 'customer/*.ps1'
       - 'operator/*.ps1'
       - 'operator/*.cs'
+      - 'operator/ctl/**'
       - 'tests/*.ps1'
       - '.github/workflows/**'
   pull_request:
@@ -15,6 +16,7 @@ on:
       - 'customer/*.ps1'
       - 'operator/*.ps1'
       - 'operator/*.cs'
+      - 'operator/ctl/**'
       - 'tests/*.ps1'
       - '.github/workflows/**'
 permissions:
@@ -24,6 +26,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/ctl/go.mod
+          cache-dependency-path: operator/ctl/go.sum
+      - name: Verify Go controller on Windows
+        shell: powershell
+        working-directory: operator/ctl
+        run: go test ./...
+
       - name: Download pinned OpenSSH 8.1 authentication fixture
         shell: powershell
         run: |
@@ -39,6 +50,7 @@ jobs:
       - name: Windows PowerShell 5.1 syntax and lifecycle tests
         shell: powershell
         run: |
+          ./tests/test_windows_runtime_selection.ps1
           ./tests/test_windows_client.ps1
           ./tests/test_windows_cleanup.ps1
           ./tests/test_windows_identity.ps1

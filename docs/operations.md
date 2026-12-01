@@ -51,6 +51,11 @@ SSH 全局闲置设置页面需要同步部署控制台 Web 模块、broker、�
 配置原地保留；已有会话不迁移。管理员页面保存后重新读取核对，状态目录的
 `policy-audit.jsonl` 只证明请求曾被尝试，配置值才代表实际生效结果。
 
+会话列表 JSON、Web 强关与重签需同步更新 Edge manager/bridge、控制机 broker/sudoers 和 Web。
+Go 自关还需要在 Edge 更新并验证匹配操作端账号的 `ExposeAuthInfo yes` 和
+`AcceptEnv TSUITE_CLIENT_CLEANUP_REPORTED`。清理报告是持证客户端的声明，审计时结合客户日志。
+重签保留每会话 CA 和之前已经签发的证书。旧路径的脚本下载仍需维护。
+
 ## 版本发布
 
 VERSION 为 `X.Y.Z`；验证通过后提交、创建同版本不可移动 tag `vX.Y.Z`。

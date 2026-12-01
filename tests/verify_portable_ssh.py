@@ -139,6 +139,8 @@ with tempfile.TemporaryDirectory(prefix="portable-sshd-", dir=pathlib.Path.home(
         check([*direct, "printf direct-edge-customer-ok"], True, "direct-edge-customer-ok")
         check([*ssh(ep), "show", "012345abcdef"], True, "012345abcdef")
         check([*ssh(ep), "proxy", "fedcba543210"], False)
+        check([*ssh(ep), "show", "fedcba543210"], False)
+        check([*ssh(ep), "close", "fedcba543210"], False)
         check([*ssh(ep), "id"], False)
         check([*ssh(cp, "wrong"), "true"], False)
         if options.operator_pwsh:

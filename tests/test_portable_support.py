@@ -56,6 +56,7 @@ class PortableClaimTest(unittest.TestCase):
             "id": self.session_id,
             "status": "issued",
             "portable_operator": True,
+            "token_expires_at": int(time.time()) + 900,
             "expires_at": int(time.time()) + 900,
         }
 
@@ -173,6 +174,62 @@ class PortableClaimTest(unittest.TestCase):
             ):
                 with self.assertRaises(REMOTE.RemoteActionError):
                     REMOTE.claim_operator(self.settings, self.request)
+
+    def test_reissue_replaces_bearer_once_records_actor_and_preserves_ca(self):
+        remote = self.remote | {"created_by": "alice", "customer": "accounting", "platform": "linux"}
+        actor = {"login": "alice", "is_admin": False, "provider": "github", "request_id": "012345abcdef",
+            "expected_generation": 0}
+        before = REMOTE.identity_path(self.settings, self.session_id).read_bytes()
+        with mock.patch.object(REMOTE, "remote_session", return_value=remote):
+            initial = REMOTE.claim_operator(self.settings, self.request)
+            reissued = REMOTE.reissue_claim(self.settings, self.session_id, actor)
+            with self.assertRaises(REMOTE.RemoteActionError) as stale:
+                REMOTE.reissue_claim(self.settings, self.session_id, actor)
+            self.assertEqual(stale.exception.code, "grant_conflict")
+            with self.assertRaises(REMOTE.RemoteActionError) as replaced:
+                REMOTE.claim_operator(self.settings, self.request)
+            self.assertEqual(replaced.exception.code, "claim_invalid_token")
+            latest = self.request | {"token": reissued["operator_claim_token"]}
+            REMOTE.claim_operator(self.settings, latest)
+            with self.assertRaises(REMOTE.RemoteActionError) as duplicate:
+                REMOTE.claim_operator(self.settings, latest)
+            self.assertEqual(duplicate.exception.code, "claim_already_consumed")
+        self.assertIn("ssh-ed25519-cert-v01", initial["certificate"])
+        self.assertEqual(REMOTE.identity_path(self.settings, self.session_id).read_bytes(), before)
+        state = REMOTE.load_local_session(self.settings, self.session_id)
+        self.assertEqual(state["claim_generation"], 1)
+        self.assertEqual(state["claim_reissues"][0]["request_id"], actor["request_id"])
+        self.assertNotIn(reissued["operator_claim_token"], json.dumps(state))
+
+    def test_close_wins_against_reissue_waiting_for_the_same_session_lock(self):
+        entered, proceed = threading.Event(), threading.Event()
+        remote = self.remote | {"created_by": "alice", "customer": "accounting", "platform": "linux"}
+        actor = {"login": "alice", "is_admin": False, "provider": "github", "request_id": "012345abcdef",
+            "expected_generation": 0}
+
+        def close(*args):
+            entered.set()
+            if not proceed.wait(4):
+                raise RuntimeError("test did not release close")
+            remote["status"] = "closed"
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with (
+            mock.patch.object(REMOTE, "remote_session", return_value=remote),
+            mock.patch.object(REMOTE, "close_remote", side_effect=close),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            closing = workers.submit(REMOTE.close_session, self.settings, self.session_id, "alice")
+            try:
+                self.assertTrue(entered.wait(3))
+                reissue = workers.submit(REMOTE.reissue_claim, self.settings, self.session_id, actor)
+                self.assertFalse(reissue.done())
+            finally:
+                proceed.set()
+            closing.result(timeout=4)
+            with self.assertRaises(REMOTE.RemoteActionError) as ended:
+                reissue.result(timeout=4)
+            self.assertEqual(ended.exception.code, "session_ended")
 
     def test_unknown_session_does_not_create_lock_files(self):
         before = set(self.settings.state_dir.rglob("*"))

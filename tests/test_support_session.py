@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import sys
@@ -179,6 +181,63 @@ class SupportSessionTest(unittest.TestCase):
 				self.assertEqual(confirmed, old_session_id)
 				self.assertEqual(self.store.load("012345abcdef")["status"], "issued")
 
+	def test_reconcile_accepts_expired_session_before_edge_gc(self):
+		token = self.save_issued_session()
+		old_id = "111111111111"
+		self.save_terminal_session(old_id, "expired")
+		old = self.store.load(old_id)
+		old["status"] = "enrolled"
+		self.store.save(old)
+		self.assertEqual(SUPPORT.confirm_session_replacement(self.store, token, "012345abcdef", old_id), old_id)
+		self.assertEqual(self.store.load(old_id)["status"], "enrolled")
+		self.assertEqual(self.store.load("012345abcdef")["status"], "issued")
+
+	def test_edge_force_close_checks_reachability_under_lock_and_audits_recovery(self):
+		self.save_issued_session()
+		target = "012345abcdef"
+		original = self.store.load(target)
+		original.update(status="revoking", closed_by="first-operator", close_mode="normal", close_reason="first")
+		self.store.save(original)
+		argv = ["tsuite-support-session", "close", target, "--closed-by", "second-operator", "--mode", "force",
+			"--reason", "offline after cleanup", "--web-provider", "github", "--request-id", "012345abcdef",
+			"--require-offline"]
+		locked = False
+		original_lock = SUPPORT.SessionStore.locked
+
+		@contextlib.contextmanager
+		def tracked_lock(store):
+			nonlocal locked
+			with original_lock(store):
+				locked = True
+				try:
+					yield
+				finally:
+					locked = False
+
+		def confirm(reachability):
+			self.assertTrue(locked)
+			return reachability
+
+		with mock.patch.object(SUPPORT.Settings, "load", return_value=self.settings), \
+			mock.patch.object(SUPPORT.SessionStore, "locked", tracked_lock), \
+			mock.patch.object(SUPPORT, "terminate_session") as terminate:
+			for reachable, error in ((True, "force_online"), (None, "tunnel_probe_failed")):
+				probe = mock.Mock(side_effect=lambda _: confirm(reachable))
+				with self.subTest(reachable=reachable), mock.patch.object(SUPPORT.sys, "argv", argv), \
+					mock.patch.object(SUPPORT, "tunnel_reachability", probe), contextlib.redirect_stderr(io.StringIO()) as stderr:
+					self.assertEqual(SUPPORT.main(), 1)
+					self.assertIn(error, stderr.getvalue())
+					terminate.assert_not_called()
+			with mock.patch.object(SUPPORT.sys, "argv", argv), \
+				mock.patch.object(SUPPORT, "tunnel_reachability", side_effect=lambda _: confirm(False)):
+				self.assertEqual(SUPPORT.main(), 0)
+				terminate.assert_called_once()
+		record = self.store.load(target)
+		self.assertEqual(record["closed_by"], "first-operator")
+		self.assertEqual(record["close_events"][0]["closed_by"], "second-operator")
+		self.assertEqual(record["close_events"][0]["reason"], "offline after cleanup")
+		self.assertEqual(record["close_events"][0]["request_id"], "012345abcdef")
+
 	def test_active_remote_session_cannot_be_reconciled(self):
 		token = self.save_issued_session()
 		old_session_id = "333333333333"
@@ -280,7 +339,9 @@ class StaticSecurityTest(unittest.TestCase):
 		self.assertIn('remove_broker_membership "$OPERATOR_USER"', prepare)
 		self.assertIn('remove_broker_membership "$CONSOLE_USER"', prepare)
 		web_alias = next(line for line in prepare.splitlines() if line.startswith("Cmnd_Alias TSUITE_SUPPORT_WEB"))
-		self.assertNotIn("force-close", web_alias)
+		self.assertNotIn(" force-close *", web_alias)
+		self.assertIn(" force-close-web *", web_alias)
+		self.assertIn(" reissue-claim *", web_alias)
 		self.assertNotIn(" ssh *", web_alias)
 		self.assertNotIn(" run *", web_alias)
 		self.assertIn('"$CONFIG_DIR/operator_ed25519"', control_installer)
