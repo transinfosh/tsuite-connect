@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
@@ -14,6 +15,35 @@ namespace TSuiteConnect {
         public static void ReplaceFile(string source, string destination) {
             File.Replace(source, destination, null);
         }
+
+        public static void MakePrivate(string path, string sid, bool directory) {
+            const uint ownerInformation = 0x00000001u;
+            const uint daclInformation = 0x00000004u;
+            const uint protectedDaclInformation = 0x80000000u;
+            string inheritance = directory ? "OICI" : "";
+            RawSecurityDescriptor security = new RawSecurityDescriptor(
+                "O:" + sid + "D:P(A;" + inheritance + ";FA;;;" + sid + ")");
+            byte[] descriptor = new byte[security.BinaryLength];
+            security.GetBinaryForm(descriptor, 0);
+            Check(SetFileSecurity(path, protectedDaclInformation | daclInformation, descriptor));
+            // The operator gains WRITE_OWNER through the private DACL. An elevated
+            // token otherwise can leave Administrators as the object's owner.
+            Check(SetFileSecurity(path, ownerInformation, descriptor));
+        }
+
+        public static void StartDetached(string executable, string[] arguments) {
+            StartupInfoEx startup = new StartupInfoEx();
+            startup.info.cb = Marshal.SizeOf(typeof(StartupInfo));
+            ProcessInformation process;
+            const uint detachedProcess = 0x00000008;
+            Check(CreateProcess(executable, new StringBuilder(Quote(executable) + " " + Arguments(arguments)),
+                IntPtr.Zero, IntPtr.Zero, false, detachedProcess, IntPtr.Zero, null, ref startup, out process));
+            CloseHandle(process.thread);
+            CloseHandle(process.process);
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetFileSecurity(string path, uint information, byte[] descriptor);
 
         public static void CreateSessionDirectory(string path) {
             // Directory.CreateDirectory is idempotent; native CreateDirectory refuses an existing identity.

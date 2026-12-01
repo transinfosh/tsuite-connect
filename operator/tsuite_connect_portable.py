@@ -128,7 +128,7 @@ def edge_arguments(root, settings):
 
 def session_status(root, settings):
     response = subprocess.run(
-        [*edge_arguments(root, settings), "show", settings["id"]], text=True, capture_output=True, timeout=20
+        [*edge_arguments(root, settings), "show", settings["id"]], text=True, capture_output=True, timeout=20, stdin=subprocess.DEVNULL
     )
     if response.returncode:
         if "Permission denied (publickey" in response.stderr:

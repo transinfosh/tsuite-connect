@@ -16,7 +16,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Status } from './shared'
 import { transition } from '@/lib/transition'
 import type { ConsoleModel } from '@/lib/use-console'
-import type { Session } from '@/lib/types'
+import { activeSession, tunnelLabel, type Session } from '@/lib/types'
 
 function SessionId({ session, model: m }: { session: Session; model: ConsoleModel }) {
   return (
@@ -40,7 +40,7 @@ function Actions({ session, model: m }: { session: Session; model: ConsoleModel 
       <Button variant="outline" size="sm" onClick={() => void m.navigate(`/session/${session.id}`)}>
         查看详情
       </Button>
-      {['issued', 'enrolled'].includes(session.status) && (
+      {activeSession(session) && (
         <Button
           variant="outline"
           size="sm"
@@ -50,7 +50,7 @@ function Actions({ session, model: m }: { session: Session; model: ConsoleModel 
             m.setCloseTarget(session)
           }}
         >
-          关闭会话
+          {session.status === 'revoking' ? '重试关闭' : '关闭会话'}
         </Button>
       )}
     </div>
@@ -98,6 +98,7 @@ export function Sessions({ model: m }: { model: ConsoleModel }) {
               </TabsTrigger>
               <TabsTrigger value="enrolled">已连接</TabsTrigger>
               <TabsTrigger value="issued">等待客户</TabsTrigger>
+              <TabsTrigger value="revoking">正在关闭</TabsTrigger>
             </TabsList>
           </Tabs>
           <div className="flex items-center gap-2">
@@ -166,7 +167,12 @@ export function Sessions({ model: m }: { model: ConsoleModel }) {
                             <SessionId session={session} model={m} />
                           </TableCell>
                           <TableCell>
-                            <Status status={session.status} />
+                            <span className="inline-flex flex-wrap items-center gap-2">
+                              <Status status={session.status} />
+                              {session.tunnel_reachable !== undefined && (
+                                <span className="text-xs text-muted-foreground">{tunnelLabel(session)}</span>
+                              )}
+                            </span>
                           </TableCell>
                           <TableCell className="font-mono text-xs text-muted-foreground">
                             {session.remote_port}
@@ -195,7 +201,12 @@ export function Sessions({ model: m }: { model: ConsoleModel }) {
                         <div key={session.id} className="space-y-2 px-3 py-2">
                           <SessionId session={session} model={m} />
                           <div className="flex items-center justify-between">
-                            <Status status={session.status} />
+                            <span className="inline-flex flex-wrap items-center gap-2">
+                              <Status status={session.status} />
+                              {session.tunnel_reachable !== undefined && (
+                                <span className="text-xs text-muted-foreground">{tunnelLabel(session)}</span>
+                              )}
+                            </span>
                             <span className="text-xs text-muted-foreground">
                               回环端口 {session.remote_port}
                             </span>

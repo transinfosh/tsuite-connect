@@ -470,7 +470,7 @@ class SupportConsoleTest(unittest.TestCase):
 		arguments = manager.call_args.args
 		self.assertIn("--operator-public-key", arguments)
 		self.assertIn("--created-by", arguments)
-		self.assertIn("--purpose", arguments)
+		self.assertIn("--purpose=upgrade SRM", arguments)
 		self.assertEqual(manager.call_args.kwargs["input_text"], "ssh-ed25519 " + "A" * 44)
 
 	def test_optional_purpose_passes_bridge_and_cli_but_reason_remains_required(self):
@@ -500,7 +500,7 @@ class SupportConsoleTest(unittest.TestCase):
 			"close", "012345abcdef",
 			"--closed-by", "alice",
 			"--mode", "force",
-			"--reason", "客户服务器已离线，记录残留风险",
+			"--reason=客户服务器已离线，记录残留风险",
 		))
 
 	def test_edge_proxy_relays_only_the_requested_active_session(self):

@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import struct
 import tempfile
 import time
 from dataclasses import dataclass
@@ -31,7 +32,9 @@ CONFIG_PATH = pathlib.Path("/etc/tsuite-connect-control/action.json")
 
 
 class RemoteActionError(RuntimeError):
-	pass
+	def __init__(self, message: str, code: str | None = None):
+		super().__init__(message)
+		self.code = code
 
 
 def atomic_write(path: pathlib.Path, content: str, mode: int = 0o600) -> None:
@@ -131,7 +134,8 @@ def run(
 	env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
 	return subprocess.run(
-		args, input=input_text, text=True, check=False, capture_output=True, env=env
+		args, input=input_text, stdin=subprocess.DEVNULL if input_text is None else None,
+		text=True, check=False, capture_output=True, env=env, timeout=23
 	)
 
 
@@ -146,6 +150,9 @@ def customer_proxy_environment() -> dict[str, str]:
 def ensure_success(result: subprocess.CompletedProcess[str], message: str) -> str:
 	if result.returncode != 0:
 		detail = result.stderr.strip() or message
+		for line in detail.splitlines():
+			if re.fullmatch(r"TSUITE_ACTION_ERROR (force_online|tunnel_probe_failed|platform_conflict|session_ended)", line):
+				raise RemoteActionError(message, line.split()[1])
 		raise RemoteActionError(detail)
 	return result.stdout
 
@@ -157,7 +164,8 @@ def bridge_ssh_args(settings: Settings, *, multiplex: bool = True) -> list[str]:
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", f"UserKnownHostsFile={settings.known_hosts_file}",
 		"-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
-		"-o", "ConnectionAttempts=1", "-p", str(settings.port),
+		"-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=30",
+		"-o", "ServerAliveCountMax=3", "-p", str(settings.port),
 	]
 	if multiplex:
 		arguments.extend([
@@ -189,7 +197,11 @@ def remote_action(
 	input_text: str | None = None,
 	multiplex: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-	return run([*bridge_ssh_args(settings, multiplex=multiplex), *arguments], input_text=input_text)
+	command = [shlex.quote(argument) for argument in arguments]
+	result = run([*bridge_ssh_args(settings, multiplex=multiplex), *command], input_text=input_text)
+	if multiplex and result.returncode == 255 and arguments[0] in {"show", "list", "policy-show"}:
+		return run([*bridge_ssh_args(settings, multiplex=False), *command], input_text=input_text)
+	return result
 
 
 def session_state_path(settings: Settings, session_id: str) -> pathlib.Path:
@@ -217,11 +229,29 @@ def local_session_lock(settings: Settings, session_id: str):
 	session_state_path(settings, session_id)
 	lock_path = settings.state_dir / "sessions" / f"{session_id}.claim.lock"
 	with lock_path.open("a", encoding="utf-8") as lock:
-		fcntl.flock(lock, fcntl.LOCK_EX)
+		deadline = time.monotonic() + 22
+		while True:
+			try:
+				fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+				break
+			except BlockingIOError:
+				if time.monotonic() >= deadline:
+					raise RemoteActionError("等待会话锁超时", "operation_timeout")
+				time.sleep(0.05)
 		yield
 
 
 def remove_local_session(settings: Settings, session_id: str) -> None:
+	state = session_state_path(settings, session_id)
+	if state.is_file():
+		local = read_json(state)
+		events = local.get("claim_reissues")
+		if events:
+			atomic_write(settings.state_dir / "audit" / f"{session_id}.json",
+				json.dumps({"session_id": session_id, "reissues": events}, ensure_ascii=False) + "\n")
+		digests = {key: local[key] for key in ("claim_hash", "claim_consumed_hash", "claim_expires_at") if key in local}
+		if digests and local.get("claim_expires_at", 0) > int(time.time()):
+			atomic_write(state.with_suffix(".ended"), json.dumps(digests) + "\n")
 	for path in (identity_path(settings, session_id), session_state_path(settings, session_id)):
 		with contextlib.suppress(FileNotFoundError):
 			path.unlink()
@@ -312,6 +342,7 @@ def create_session(
 					"idle_timeout_seconds": created.get("idle_timeout_seconds"),
 					"identity_file": str(identity_path(settings, session_id)),
 					"claim_hash": hashlib.sha256(claim_token.encode()).hexdigest(),
+					"claim_generation": 1,
 					"claim_expires_at": created["token_expires_at"],
 				}, ensure_ascii=False, sort_keys=True) + "\n",
 			)
@@ -323,14 +354,14 @@ def create_session(
 	return created
 
 
-def set_customer_platform(settings: Settings, session_id: str, platform: str) -> dict[str, Any]:
+def set_customer_platform(settings: Settings, session_id: str, platform: str, expected: str | None = None) -> dict[str, Any]:
 	if platform not in ("linux", "windows"):
 		raise RemoteActionError("客户操作系统无效")
 	with local_session_lock(settings, session_id):
 		remote = remote_session(settings, session_id)
 		if remote.get("status") != "issued":
 			raise RemoteActionError("客户已接入，不能再切换客户机操作系统")
-		request = json.dumps({"platform": platform}, separators=(",", ":")) + "\n"
+		request = json.dumps({"platform": platform, "expected_platform": expected}, separators=(",", ":")) + "\n"
 		result = remote_action(settings, "set-platform", session_id, input_text=request)
 		try:
 			updated = json.loads(ensure_success(result, "无法设置客户机操作系统"))
@@ -453,6 +484,7 @@ def close_session(
 	*,
 	force: bool = False,
 	reason: str | None = None,
+	web_actor: dict[str, Any] | None = None,
 ) -> None:
 	with local_session_lock(settings, session_id):
 		remote = remote_session(settings, session_id)
@@ -484,13 +516,17 @@ def close_session(
 		close_reason = reason if force else (
 			"客户侧清理已确认" if status in {"enrolled", "revoking"} else "客户尚未接入"
 		)
-		result = close_remote(
-			settings,
-			session_id,
-			closed_by,
-			"force" if force else "normal",
-			close_reason or "运维人员强制撤销会话",
-		)
+		if web_actor is not None:
+			request = json.dumps(web_actor | {"closed_by": closed_by, "mode": "force", "reason": close_reason}) + "\n"
+			result = remote_action(settings, "force-close-web", session_id, input_text=request)
+		else:
+			result = close_remote(
+				settings,
+				session_id,
+				closed_by,
+				"force" if force else "normal",
+				close_reason or "运维人员强制撤销会话",
+			)
 		ensure_success(result, "堡垒机会话关闭失败")
 		remove_local_session(settings, session_id)
 
@@ -498,6 +534,11 @@ def close_session(
 def garbage_collect(settings: Settings) -> None:
 	sessions_dir = settings.state_dir / "sessions"
 	now = int(time.time())
+	for ended in sessions_dir.glob("*.ended"):
+		if SESSION_RE.fullmatch(ended.stem):
+			with local_session_lock(settings, ended.stem), contextlib.suppress(FileNotFoundError):
+				if read_json(ended)["claim_expires_at"] <= now:
+					ended.unlink()
 	for state_path in sessions_dir.glob("*.json"):
 		session_id = state_path.stem
 		if not SESSION_RE.fullmatch(session_id):
@@ -525,26 +566,60 @@ def garbage_collect(settings: Settings) -> None:
 					key_path.unlink()
 
 
+def live_portable_session(remote: dict[str, Any], now: int) -> bool:
+	return (
+		remote.get("portable_operator") is True
+		and remote.get("status") in {"issued", "enrolled"}
+		and now < remote["expires_at"]
+		and (remote["status"] != "issued" or now < remote["token_expires_at"])
+	)
+
+
+def ed25519_key(value: str) -> bool:
+	try:
+		blob = base64.b64decode(value.split(" ", 1)[1], validate=True)
+	except (ValueError, IndexError):
+		return False
+	return len(blob) == 51 and blob[:19] == struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32)
+
+
 def claim_operator(settings: Settings, request: dict[str, Any]) -> dict[str, Any]:
-	"""Consume a bearer grant under a per-session lock, sign only its bound principal."""
+	"""Consume a bearer grant under the same lock as grant reissue."""
 	session_id = request.get("id", "")
 	token = request.get("token", "")
 	public_key = request.get("public_key", "")
 	if (not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id)
 		or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
-		or not isinstance(public_key, str) or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", public_key)):
-		raise RemoteActionError("授权请求无效")
-	if not session_state_path(settings, session_id).is_file():
-		raise RemoteActionError("授权请求无效")
+		or not isinstance(public_key, str) or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", public_key)
+		or not ed25519_key(public_key)):
+		raise RemoteActionError("授权请求无效", "claim_invalid_request")
+	state = session_state_path(settings, session_id)
+	ended = state.with_suffix(".ended")
+	if not (state.is_file() or ended.is_file()):
+		raise RemoteActionError("授权无效", "claim_invalid_token")
 	with local_session_lock(settings, session_id):
+		if not state.is_file():
+			prior = read_json(ended) if ended.is_file() else {}
+			supplied = hashlib.sha256(token.encode()).hexdigest()
+			valid = secrets.compare_digest(prior.get("claim_hash", ""), supplied)
+			used = secrets.compare_digest(prior.get("claim_consumed_hash", ""), supplied)
+			if valid or used:
+				raise RemoteActionError("会话已经结束", "session_ended")
+			raise RemoteActionError("授权无效", "claim_invalid_token")
 		local = load_local_session(settings, session_id)
-		if (local.get("claim_consumed_at") or int(time.time()) >= local.get("claim_expires_at", 0)
-			or not secrets.compare_digest(local.get("claim_hash", ""), hashlib.sha256(token.encode()).hexdigest())):
-			raise RemoteActionError("授权已经领取或失效")
+		supplied = hashlib.sha256(token.encode()).hexdigest()
+		active = secrets.compare_digest(local.get("claim_hash", ""), supplied)
+		consumed = secrets.compare_digest(local.get("claim_consumed_hash", ""), supplied)
+		if not (active or consumed):
+			raise RemoteActionError("授权无效", "claim_invalid_token")
 		remote = remote_session(settings, session_id)
-		if (not remote.get("portable_operator") or remote.get("status") not in {"issued", "enrolled"}
-			or int(time.time()) >= remote.get("expires_at", 0)):
-			raise RemoteActionError("会话已经结束或不支持操作端接入")
+		if not live_portable_session(remote, int(time.time())):
+			raise RemoteActionError("会话已经结束", "session_ended")
+		if int(time.time()) >= local["claim_expires_at"]:
+			raise RemoteActionError("授权已过期", "claim_expired")
+		if consumed:
+			raise RemoteActionError("授权已经领取", "claim_already_consumed")
+		known_hosts = settings.known_hosts_file.read_text(encoding="utf-8")
 		with tempfile.TemporaryDirectory(prefix="tsuite-support-sign.") as temporary:
 			key = pathlib.Path(temporary) / "operator.pub"
 			key.write_text(public_key + "\n", encoding="utf-8")
@@ -552,21 +627,94 @@ def claim_operator(settings: Settings, request: dict[str, Any]) -> dict[str, Any
 			# No global CA trust exists; deleting those lines revokes this certificate.
 			ensure_success(run([
 				"ssh-keygen", "-q", "-s", str(identity_path(settings, session_id)),
-				"-I", f"tsuite-portable:{session_id}", "-n", session_id,
+				"-I", f"tsuite-portable:{session_id}", "-z", str(local.get("claim_generation", 0)), "-n", session_id,
 				"-V", "-1m:forever", "-O", "clear", "-O", "permit-pty", str(key),
 			]), "无法签发操作端证书")
 			certificate = key.with_name("operator-cert.pub").read_text(encoding="utf-8").strip()
 		local["claim_consumed_at"] = int(time.time())
 		local["claimed_public_key"] = public_key
-		local.pop("claim_hash", None)
+		local["claim_consumed_hash"] = local.pop("claim_hash")
 		atomic_write(session_state_path(settings, session_id), json.dumps(local, ensure_ascii=False) + "\n")
 		return {
 			"id": session_id, "certificate": certificate, "host": settings.host,
 			"port": settings.port, "user": settings.user,
-			"known_hosts": settings.known_hosts_file.read_text(encoding="utf-8"),
+			"known_hosts": known_hosts,
 			"expires_at": remote["expires_at"],
 		}
 
+
+
+def grant_status(settings: Settings, session_id: str) -> dict[str, Any]:
+	if not session_state_path(settings, session_id).is_file():
+		return {"available": False}
+	with local_session_lock(settings, session_id):
+		if not session_state_path(settings, session_id).is_file():
+			return {"available": False}
+		local = load_local_session(settings, session_id)
+		now = int(time.time())
+		return {
+			"available": True,
+			"generation": local.get("claim_generation", 0),
+			"expires_at": local.get("claim_expires_at", 0),
+			"status": "claimed" if local.get("claim_consumed_at") else
+				("expired" if now >= local.get("claim_expires_at", 0) else "pending"),
+		}
+
+
+def reissue_claim(settings: Settings, session_id: str, actor: dict[str, Any]) -> dict[str, Any]:
+	with local_session_lock(settings, session_id):
+		remote = remote_session(settings, session_id)
+		if not live_portable_session(remote, int(time.time())):
+			raise RemoteActionError("会话已经结束或没有操作端授权", "session_ended")
+		if not actor["is_admin"] and remote.get("created_by") != actor["login"]:
+			raise RemoteActionError("只有创建者或管理员可以重新签发授权", "grant_forbidden")
+		if not session_state_path(settings, session_id).is_file():
+			raise RemoteActionError("控制机没有会话授权记录", "grant_unavailable")
+		local = load_local_session(settings, session_id)
+		generation = local.get("claim_generation", 0)
+		if actor["expected_generation"] != generation:
+			raise RemoteActionError("操作端授权已经变化", "grant_conflict")
+		token = secrets.token_urlsafe(32)
+		now = int(time.time())
+		for key in ("claim_consumed_at", "claim_consumed_hash", "claimed_public_key"):
+			local.pop(key, None)
+		local["claim_hash"] = hashlib.sha256(token.encode()).hexdigest()
+		local["claim_expires_at"] = now + 900
+		local["claim_generation"] = generation + 1
+		events = local.setdefault("claim_reissues", [])
+		events.append({
+			"login": actor["login"], "provider": actor["provider"], "request_id": actor["request_id"],
+			"at": now, "generation": generation + 1, "count": len(events) + 1,
+		})
+		atomic_write(session_state_path(settings, session_id), json.dumps(local, ensure_ascii=False) + "\n")
+		return {key: remote[key] for key in ("id", "customer", "platform")} | {
+			"purpose": remote.get("purpose", ""), "operator_claim_token": token,
+			"grant_generation": generation + 1, "claim_expires_at": local["claim_expires_at"],
+		}
+
+
+def read_actor(action: str) -> dict[str, Any]:
+	body = sys.stdin.buffer.read(8193)
+	if len(body) > 8192:
+		raise RemoteActionError("请求过大")
+	value = json.loads(body)
+	if not isinstance(value, dict):
+		raise RemoteActionError("请求无效")
+	required = {"login", "provider", "is_admin", "request_id",
+		"reason" if action == "force-close-web" else "expected_generation"}
+	if (value.keys() != required or not isinstance(value["login"], str) or type(value["is_admin"]) is not bool
+		or value["provider"] not in {"local", "github"}
+		or not isinstance(value["request_id"], str)
+		or not re.fullmatch(r"[a-f0-9]{12}", value["request_id"])):
+		raise RemoteActionError("操作身份无效")
+	validate_created_by(value["login"])
+	if action == "force-close-web":
+		if not isinstance(value["reason"], str):
+			raise RemoteActionError("关闭原因无效")
+		value["reason"] = validate_purpose(value["reason"])
+	elif type(value["expected_generation"]) is not int or value["expected_generation"] < 0:
+		raise RemoteActionError("授权代次无效")
+	return value
 
 def parser() -> argparse.ArgumentParser:
 	root = argparse.ArgumentParser(description=__doc__)
@@ -588,12 +736,15 @@ def parser() -> argparse.ArgumentParser:
 	set_platform = subparsers.add_parser("set-platform")
 	set_platform.add_argument("session_id", type=validate_session_id)
 	set_platform.add_argument("platform", choices=("linux", "windows"))
+	set_platform.add_argument("--expected-platform", choices=("linux", "windows", "pending"))
 	ssh_parser = subparsers.add_parser("ssh")
 	ssh_parser.add_argument("session_id", type=validate_session_id)
 	run_parser = subparsers.add_parser("run")
 	run_parser.add_argument("session_id", type=validate_session_id)
 	run_parser.add_argument("remote_command", nargs=argparse.REMAINDER)
-	subparsers.add_parser("list")
+	subparsers.add_parser("list").add_argument("--json", action="store_true")
+	for action in ("force-close-web", "grant-status", "reissue-claim"):
+		subparsers.add_parser(action).add_argument("session_id", type=validate_session_id)
 	subparsers.add_parser("policy-show")
 	policy = subparsers.add_parser("policy-set")
 	policy.add_argument("--seconds", type=int, required=True)
@@ -626,15 +777,26 @@ def main() -> int:
 			raise RemoteActionError("授权请求无效")
 		print(json.dumps(claim_operator(settings, request), ensure_ascii=False))
 		return 0
+	if args.action == "grant-status":
+		print(json.dumps(grant_status(settings, args.session_id)))
+		return 0
+	if args.action in {"force-close-web", "reissue-claim"}:
+		actor = read_actor(args.action)
+		if args.action == "force-close-web":
+			close_session(settings, args.session_id, actor.pop("login"), force=True,
+				reason=actor.pop("reason"), web_actor=actor)
+		else:
+			print(json.dumps(reissue_claim(settings, args.session_id, actor), ensure_ascii=False))
+		return 0
 	if args.action == "create":
 		created = create_session(settings, args.customer, args.created_by, args.purpose, args.platform)
 		print(json.dumps(created, ensure_ascii=False, separators=(",", ":")))
 		return 0
 	if args.action == "set-platform":
-		print(json.dumps(set_customer_platform(settings, args.session_id, args.platform), ensure_ascii=False, separators=(",", ":")))
+		print(json.dumps(set_customer_platform(settings, args.session_id, args.platform, args.expected_platform), ensure_ascii=False, separators=(",", ":")))
 		return 0
 	if args.action == "list":
-		result = remote_action(settings, "list")
+		result = remote_action(settings, "list", *(("--json",) if args.json else ()))
 		sys.stdout.write(ensure_success(result, "无法读取会话列表"))
 		return 0
 	if args.action == "gc":
@@ -667,6 +829,12 @@ def main() -> int:
 if __name__ == "__main__":
 	try:
 		raise SystemExit(main())
-	except (RemoteActionError, KeyError, TypeError, ValueError) as error:
+	except subprocess.TimeoutExpired:
+		print("TSUITE_ACTION_ERROR operation_timeout", file=sys.stderr)
+		raise SystemExit(1)
+	except RemoteActionError as error:
+		print(f"TSUITE_ACTION_ERROR {error.code}" if error.code else f"错误: {error}", file=sys.stderr)
+		raise SystemExit(1)
+	except (argparse.ArgumentTypeError, KeyError, OSError, TypeError, ValueError) as error:
 		print(f"错误: {error}", file=sys.stderr)
 		raise SystemExit(1)

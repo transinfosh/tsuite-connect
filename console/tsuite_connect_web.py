@@ -42,10 +42,16 @@ class WebApplication:
             f"{name}={value}; Path={path}; Secure; HttpOnly; SameSite={'Strict' if strict else 'Lax'}; Max-Age={age}",
         )
 
-    def commands(self, created, customer, purpose, operator_platform="linux", grant=None):
+    def operator_platforms(self):
+        platforms = {"linux", "windows"}
+        if self.core.CTL_ARTIFACTS["darwin"] in self.core.ctl_manifest(self.settings):
+            platforms.add("darwin")
+        return platforms
+
+    def commands(self, created, customer, purpose, operator_platform="linux", grant=None, operator_only=False):
         session_id = str(created["id"])
         command = created.get("customer_command")
-        if not isinstance(command, str):
+        if not operator_only and not isinstance(command, str):
             raise self.core.ConsoleError("远程会话服务未返回客户接入命令")
         if grant is None and isinstance(created.get("operator_claim_token"), str):
             grant = json.dumps(
@@ -57,16 +63,27 @@ class WebApplication:
             "customer": customer,
             "purpose": purpose,
             "platform": created.get("platform", "linux"),
-            "customer_command": command,
+            "customer_command": command or "",
+            "grant_generation": created.get("grant_generation", 1),
             "operator_platform": operator_platform,
             "grant": grant,
         }
         if grant:
-            operator, _, _ = self.core.operator_command(self.settings.public_url, grant, operator_platform)
-            result["operator_command"] = operator
-            result["ai_instructions"] = self.core.operator_ai_instructions(
-                customer, purpose, session_id, operator_platform, result["platform"], operator
-            )
+            ctl = self.core.ctl_operator_commands(self.settings, grant, operator_platform, session_id)
+            if ctl:
+                operator, run = ctl
+                result["operator_command"] = operator
+                result["ai_instructions"] = (
+                    f"先在控制机运行一次以下授权命令。\n{operator}\n\n"
+                    f"再验证远端主机名并检查退出码。\n{run}'hostname'\n\n"
+                    f"后续通过同一条 exec 命令传入远端命令。操作任务：{purpose or '[请补充任务]'}"
+                )
+            else:
+                operator, _, _ = self.core.operator_command(self.settings.public_url, grant, operator_platform)
+                result["operator_command"] = operator
+                result["ai_instructions"] = self.core.operator_ai_instructions(
+                    customer, purpose, session_id, operator_platform, result["platform"], operator
+                )
         return result
 
     def invite_info(self, token):
@@ -106,6 +123,7 @@ class WebApplication:
                     "allowed_team": self.settings.allowed_team,
                     "session_ttl_seconds": self.settings.session_ttl_seconds,
                     "local_enabled": bool(self.store.local_users()),
+                    "ctl_artifacts": self.core.ctl_manifest(self.settings),
                 },
             )
         if path == "/api/invite" and method == "GET":
@@ -118,12 +136,10 @@ class WebApplication:
             if origin and origin != f"{expected.scheme}://{expected.netloc}":
                 raise core.ConsoleError("请求来源无效，请从 Connect 页面重试。", status=HTTPStatus.FORBIDDEN)
         if path == "/login/local" and method == "POST":
+            if not self.application.rate_limit("login", form.get("username", "")):
+                raise core.ConsoleError("请求过于频繁，请稍后再试。", code="rate_limited", status=HTTPStatus.TOO_MANY_REQUESTS)
             user = self.store.local_user(form.get("username", ""))
-            if (
-                user is None
-                or not user["enabled"]
-                or not core.verify_password(form.get("password", ""), user["password_hash"])
-            ):
+            if not self.application.local_password_matches(user, form.get("password", "")):
                 raise core.ConsoleError(
                     "账号或密码不正确", code="invalid_credentials", status=HTTPStatus.UNAUTHORIZED
                 )
@@ -160,10 +176,7 @@ class WebApplication:
                 raise core.ConsoleError(
                     "动态验证码不正确或已过期", code="invalid_totp", status=HTTPStatus.UNAUTHORIZED
                 )
-            self.store.consume_local_login_challenge(challenge_id)
-            session_id, _ = self.store.new_session(
-                str(user["username"]), str(user["display_name"]), bool(user["is_admin"]), "local"
-            )
+            session_id = self.store.complete_local_login(challenge_id, user)
             return self.json(
                 respond,
                 {"step": "complete"},
@@ -192,7 +205,7 @@ class WebApplication:
             if not core.verify_totp(str(invite["totp_secret"]), form.get("totp", "")):
                 self.store.fail_local_user_invite(token)
                 raise core.ConsoleError("动态验证码不正确，请检查手机时间后重试")
-            self.store.activate_local_user_invite(token)
+            self.store.activate_local_user_invite(token, invite["totp_secret"])
             return self.json(respond, {"step": "complete"})
         if session is None:
             raise core.ConsoleError(
@@ -223,11 +236,12 @@ class WebApplication:
                 "--updated-by", str(session["login"]),
             )))
         if path == "/api/sessions" and method == "GET":
-            sessions = []
-            for line in core.manager("list").splitlines():
-                parts = line.split("\t")
-                if len(parts) == 4 and parts[2] in core.ACTIVE_STATUSES:
-                    sessions.append(dict(zip(("id", "customer", "status", "remote_port"), parts)))
+            rows = json.loads(core.manager("list", "--json"))
+            if not isinstance(rows, list):
+                raise ValueError("invalid session list")
+            fields = ("id", "customer", "status", "remote_port", "expires_at", "created_by", "tunnel_reachable")
+            sessions = [{key: row[key] for key in fields if key in row}
+                for row in rows if row["status"] in core.ACTIVE_STATUSES]
             return self.json(respond, {"sessions": sessions})
         if path == "/api/session" and method == "POST":
             customer, purpose = form.get("customer", ""), form.get("purpose", "").strip()
@@ -250,18 +264,50 @@ class WebApplication:
                 )
             )
             return self.json(respond, self.commands(created, customer, purpose))
-        match = re.fullmatch(r"/api/session/([0-9a-f]{12})(?:/(close|platform))?", path)
+        match = re.fullmatch(r"/api/session/([0-9a-f]{12})(?:/(close|platform|reissue-grant))?", path)
         if match:
             target, action = match.groups()
-            if action == "close" and method == "POST":
-                core.manager("close", target, "--closed-by", str(session["login"]))
-                return self.json(respond, {"ok": True})
+            if action in {"close", "reissue-grant"} and method == "POST":
+                diagnostic = secrets.token_hex(6)
+                actor = {
+                    "login": str(session["login"]), "provider": str(session["auth_provider"]),
+                    "is_admin": bool(session["is_admin"]), "request_id": diagnostic,
+                }
+                if action == "close":
+                    force = form.get("force", "false")
+                    if force not in {"true", "false"}:
+                        raise core.ConsoleError("关闭方式无效")
+                    if force == "true":
+                        reason = form.get("reason", "").strip()
+                        if not reason or len(reason) > 200 or any(ord(character) < 32 for character in reason):
+                            raise core.ConsoleError("请填写 1–200 个可见字符作为强制关闭原因。")
+                        core.manager("force-close-web", target, input_text=json.dumps(actor | {"reason": reason}),
+                            request_id=diagnostic)
+                    else:
+                        core.manager("close", target, "--closed-by", str(session["login"]))
+                    return self.json(respond, {"ok": True})
+                expected, platform = form.get("expected_generation", ""), form.get("operator_platform", "linux")
+                if not re.fullmatch(r"[0-9]{1,16}", expected) or platform not in self.operator_platforms():
+                    raise core.ConsoleError("授权代次或控制机操作系统无效")
+                current = json.loads(core.manager("show", target))
+                if not actor["is_admin"] and current.get("created_by") != actor["login"]:
+                    raise core.ConsoleError("只有会话创建者或管理员可以重新签发授权。", code="grant_forbidden",
+                        status=HTTPStatus.FORBIDDEN)
+                grant_info = json.loads(core.manager("reissue-claim", target,
+                    input_text=json.dumps(actor | {"expected_generation": int(expected)}), request_id=diagnostic))
+                result = self.commands(grant_info, grant_info["customer"], grant_info["purpose"], platform,
+                    operator_only=True)
+                result["customer_locked"] = True
+                return self.json(respond, result)
             if action == "platform" and method == "POST":
                 platform, operator = form.get("platform", ""), form.get("operator_platform", "")
-                if platform not in {"linux", "windows"} or operator not in {"linux", "windows"}:
+                if platform not in {"linux", "windows"} or operator not in self.operator_platforms():
                     raise core.ConsoleError("请选择受支持的操作系统")
                 grant = form.get("grant", "")
-                value = json.loads(grant)
+                try:
+                    value = json.loads(grant)
+                except ValueError as error:
+                    raise core.ConsoleError("支持机授权 JSON 无效") from error
                 if (
                     not isinstance(value, dict)
                     or value.get("id") != target
@@ -275,16 +321,17 @@ class WebApplication:
                 )
                 current = json.loads(core.manager("show", target))
                 if current.get("platform") != form.get("current_platform"):
-                    raise core.ConsoleError("会话系统状态已变化，请刷新状态后重试。")
+                    raise core.ConsoleError("会话系统状态已变化，请刷新状态后重试。", code="platform_conflict", status=HTTPStatus.CONFLICT)
                 changed = platform != current.get("platform")
                 if changed:
-                    current = json.loads(core.manager("set-platform", target, platform))
+                    current = json.loads(core.manager("set-platform", target, platform, "--expected-platform", current["platform"]))
                 else:
                     current["customer_command"] = form.get("customer_command", "")
                 result = self.commands(
-                    current, form.get("customer", ""), form.get("purpose", ""), operator, grant
+                    current, form.get("customer", ""), form.get("purpose", ""), operator, grant,
+                    operator_only=not form.get("customer_command")
                 )
-                result["customer_locked"] = current.get("status") == "enrolled"
+                result["customer_locked"] = current.get("status") != "issued" or not result["customer_command"]
                 return self.json(respond, result)
             if action is None and method == "GET":
                 info = json.loads(core.manager("show", target))
@@ -297,7 +344,23 @@ class WebApplication:
                     for key in core.DETAIL_FIELD_ORDER
                     if key in info
                 ]
-                return self.json(respond, {"id": target, "status": info.get("status"), "fields": fields})
+                detail = {key: info[key] for key in ("customer", "status", "expires_at", "created_by", "tunnel_reachable")
+                    if key in info}
+                detail.update(id=target, fields=fields)
+                now = int(self.core.time.time())
+                eligible = (
+                    info.get("status") in {"issued", "enrolled"}
+                    and info.get("expires_at", 0) > now
+                    and (info["status"] != "issued" or info.get("token_expires_at", 0) > now)
+                )
+                if info.get("portable_operator") and eligible:
+                    grant = json.loads(core.manager("grant-status", target))
+                    detail["grant_status"] = grant.get("status")
+                    detail["grant_generation"] = grant.get("generation")
+                    detail["can_reissue"] = bool(grant.get("available")) and (
+                        session["is_admin"] or info.get("created_by") == session["login"]
+                    )
+                return self.json(respond, detail)
         if path.startswith("/api/users"):
             if not session["is_admin"]:
                 raise core.ConsoleError("只有管理员可以管理用户。", status=HTTPStatus.FORBIDDEN)
@@ -351,12 +414,12 @@ class WebApplication:
     def __call__(self, environ, respond):
         path = environ.get("PATH_INFO", "/")
         method = environ.get("REQUEST_METHOD", "GET")
-        self.store.cleanup()
         if path.startswith("/api/") or (
             path in {"/login/local", "/login/local/totp"}
             and "application/json" in environ.get("HTTP_ACCEPT", "")
         ):
             try:
+                self.store.cleanup()
                 return self.api(environ, respond, path)
             except (self.core.ConsoleError, ValueError, TypeError, KeyError, OSError) as error:
                 known = isinstance(error, self.core.ConsoleError)

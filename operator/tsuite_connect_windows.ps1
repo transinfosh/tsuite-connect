@@ -46,13 +46,7 @@ function Assert-OperatorPath([string]$Path) {
 
 function Set-OperatorDirectoryPermissions([string]$Path) {
     Assert-OperatorPath $Path
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetOwner($user)
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
-        $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    [TSuiteConnect.WindowsRelay]::MakePrivate($Path, (Get-OperatorUserSid), $true)
 }
 
 function Assert-OperatorDirectoryPermissions([string]$Path) {
@@ -73,12 +67,7 @@ function Assert-OperatorDirectoryPermissions([string]$Path) {
 }
 
 function Set-OperatorFilePermissions([string]$Path) {
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = New-Object Security.AccessControl.FileSecurity
-    $acl.SetOwner($user)
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'Allow')))
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    [TSuiteConnect.WindowsRelay]::MakePrivate($Path, (Get-OperatorUserSid), $false)
 }
 
 function Write-OperatorFile([string]$Path, [string]$Value) {
@@ -337,13 +326,7 @@ function Watch-OperatorSession([string]$Root, $Settings, $Tools) {
 function Start-OperatorWatcher([string]$Root) {
     $executable = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'connect.ps1'), '-Mode', 'Watch')
-    $start = New-Object Diagnostics.ProcessStartInfo
-    $start.FileName = $executable
-    $start.Arguments = [TSuiteConnect.WindowsRelay]::Arguments([string[]]$arguments)
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $process = [Diagnostics.Process]::Start($start)
-    $process.Dispose()
+    [TSuiteConnect.WindowsRelay]::StartDetached($executable, [string[]]$arguments)
 }
 
 function New-OperatorSession([string]$Json, $Tools) {

@@ -1,10 +1,16 @@
 """Exercise the production React/JSON boundary with isolated SQLite and a mocked broker."""
 
+import concurrent.futures
+import http.client
+import hashlib
+import pathlib
 import importlib.util
 import io
 import json
 import subprocess
 import sys
+import threading
+from wsgiref.simple_server import make_server
 import unittest
 import urllib.parse
 from dataclasses import replace
@@ -56,6 +62,25 @@ class WebConsoleTest(unittest.TestCase):
         sid, csrf = app.store.new_session("alice", "Alice", admin)
         return "tsuite_connect_session=" + sid, csrf
 
+    def test_ctl_downloads_only_manifest_entries_and_provides_digest(self):
+        directory = pathlib.Path(self.temporary.name) / "dist"
+        directory.mkdir()
+        filename = "tsuite-ctl-linux-amd64"
+        body = b"fixture release"
+        digest = hashlib.sha256(body).hexdigest()
+        (directory / filename).write_bytes(body)
+        (directory / "unexpected.exe").write_bytes(body)
+        (directory / "SHA256SUMS").write_text(f"{digest}  {filename}\n{digest}  unexpected.exe\n")
+        app = WEB.WebApplication(CONSOLE.Application(replace(self.settings, ctl_artifacts=directory)), CONSOLE)
+        _, data = self.call(app, "/api/bootstrap")
+        self.assertEqual(data["ctl_artifacts"], {filename: digest})
+        response, checksum = self.call(app, "/operator-ctl/SHA256SUMS")
+        self.assertTrue(response["status"].startswith("200"))
+        self.assertEqual(checksum, f"{digest}  {filename}\n".encode())
+        for path in ("/operator-ctl/unexpected.exe", "/operator-ctl/../state"):
+            response, _ = self.call(app, path)
+            self.assertTrue(response["status"].startswith("404"))
+
     def test_bootstrap_explains_github_requirements_without_exposing_secrets(self):
         response, value = self.call(self.app(), "/api/bootstrap")
         self.assertTrue(response["status"].startswith("200"))
@@ -98,13 +123,150 @@ class WebConsoleTest(unittest.TestCase):
         self.assertTrue(response["status"].startswith("401"))
         self.assertEqual(value["error"]["code"], "login_required")
 
+    def test_malformed_public_claim_returns_json_without_calling_broker(self):
+        with mock.patch.object(CONSOLE, "manager") as manager:
+            response, value = self.call(self.app(), "/operator-claim", "POST", {"invalid": "json"})
+        manager.assert_not_called()
+        self.assertTrue(response["status"].startswith("400"))
+        self.assertEqual(value["error"]["code"], "claim_invalid_request")
+        self.assertRegex(value["error"]["request_id"], "^[0-9a-f]{12}$")
+
+    def test_public_claim_classifies_broker_errors_and_keeps_diagnostic(self):
+        app = self.app()
+        raw = json.dumps({"id": "012345abcdef", "token": "A" * 43, "public_key": "ssh-ed25519 AAAA"}).encode()
+        for expected, code in ((400, "claim_invalid_request"), (401, "claim_invalid_token"),
+                (409, "claim_already_consumed"), (410, "claim_expired"), (410, "session_ended"),
+                (502, "broker_failed"), (504, "operation_timeout")):
+            with self.subTest(code=code), mock.patch.object(CONSOLE.subprocess, "run") as child:
+                if expected == 504:
+                    child.side_effect = subprocess.TimeoutExpired([], 30)
+                else:
+                    child.return_value = subprocess.CompletedProcess([], 1, "", "TSUITE_ACTION_ERROR " + code + "\nsecret stderr")
+                headers = {}
+                environ = {"PATH_INFO": "/operator-claim", "REQUEST_METHOD": "POST",
+                    "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw)}
+                body = b"".join(app(environ, lambda status, _: headers.update(status=status)))
+                self.assertTrue(headers["status"].startswith(str(expected)))
+                error = json.loads(body)["error"]
+                self.assertEqual(error["code"], code)
+                self.assertRegex(error["request_id"], "^[0-9a-f]{12}$")
+                self.assertNotIn(b"secret stderr", body)
+
+    def test_slow_public_claim_allows_parallel_authenticated_status(self):
+        app = self.app()
+        cookie, _ = self.signed_in(app)
+        started, release = threading.Event(), threading.Event()
+
+        def manager(action, *args, **kwargs):
+            if action == "claim":
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("test did not release claim")
+                return json.dumps({"id": "012345abcdef"})
+            return "[]"
+
+        def exchange(server, method, path, body=None):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                client.request(method, path, body=body, headers={"Cookie": cookie})
+                response = client.getresponse()
+                return response.status, response.read()
+            finally:
+                client.close()
+
+        with mock.patch.object(CONSOLE, "manager", manager), make_server(
+            "127.0.0.1", 0, app, server_class=CONSOLE.BoundedServer, handler_class=CONSOLE.QuietHandler,
+        ) as server, concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                raw = json.dumps({"id": "012345abcdef", "token": "A" * 43, "public_key": "ssh-ed25519 AAAA"})
+                claim = workers.submit(exchange, server, "POST", "/operator-claim", raw)
+                self.assertTrue(started.wait(2))
+                self.assertEqual(exchange(server, "GET", "/api/sessions")[0], 200)
+                self.assertFalse(claim.done())
+                release.set()
+                self.assertEqual(claim.result(timeout=3)[0], 200)
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join()
+
+    def test_oauth_and_totp_are_single_use_under_concurrent_completion(self):
+        app = self.app(local=True)
+        state, verifier = app.store.new_oauth_state()
+        user = app.store.local_users()[0]["username"]
+        login = app.store.local_user(user)
+        challenge = app.store.new_local_login_challenge(user)
+
+        def complete_totp(_):
+            try:
+                return app.store.complete_local_login(challenge, login)
+            except CONSOLE.ConsoleError as error:
+                self.assertEqual(error.code, "challenge_expired")
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+            states = list(workers.map(lambda _: app.store.consume_oauth_state(state), range(4)))
+            sessions = list(workers.map(complete_totp, range(4)))
+        self.assertEqual([item for item in states if item], [verifier])
+        self.assertEqual(sum(item is not None for item in sessions), 1)
+
+    def test_force_close_uses_trusted_identity_and_requires_reason(self):
+        app = self.app()
+        cookie, csrf = self.signed_in(app, admin=False)
+        path = "/api/session/012345abcdef/close"
+        with mock.patch.object(CONSOLE, "manager", return_value="") as manager:
+            response, _ = self.call(app, path, "POST", {"csrf": csrf, "force": "true", "reason": " "}, cookie)
+            self.assertTrue(response["status"].startswith("400"))
+            manager.assert_not_called()
+            response, _ = self.call(app, path, "POST", {
+                "csrf": csrf, "force": "true", "reason": "Customer is offline", "is_admin": "true", "login": "other",
+            }, cookie)
+        self.assertTrue(response["status"].startswith("200"))
+        self.assertEqual(manager.call_args.args, ("force-close-web", "012345abcdef"))
+        actor = json.loads(manager.call_args.kwargs["input_text"])
+        self.assertEqual((actor["login"], actor["is_admin"], actor["provider"]), ("alice", False, "github"))
+        self.assertEqual(actor["request_id"], manager.call_args.kwargs["request_id"])
+
+    def test_reissue_rejects_other_operator_and_only_returns_new_grant_on_post(self):
+        app = self.app()
+        cookie, csrf = self.signed_in(app, admin=False)
+        path = "/api/session/012345abcdef"
+        info = {"id": "012345abcdef", "customer": "customer-one", "status": "enrolled",
+            "portable_operator": True, "created_by": "other", "expires_at": int(CONSOLE.time.time()) + 900}
+        with mock.patch.object(CONSOLE, "manager", return_value=json.dumps(info)) as manager:
+            reply, _ = self.call(app, path + "/reissue-grant", "POST",
+                {"csrf": csrf, "expected_generation": 1}, cookie)
+        self.assertTrue(reply["status"].startswith("403"))
+        manager.assert_called_once_with("show", "012345abcdef")
+        info["created_by"] = "alice"
+        with mock.patch.object(CONSOLE, "manager", side_effect=[json.dumps(info), json.dumps({
+            "available": True, "generation": 1, "status": "claimed", "claim_hash": "never-return-this",
+        })]):
+            _, detail = self.call(app, path, cookie=cookie)
+        self.assertTrue(detail["can_reissue"])
+        self.assertNotIn("never-return-this", json.dumps(detail))
+        with mock.patch.object(CONSOLE, "manager", side_effect=[json.dumps(info), json.dumps(info | {
+            "operator_claim_token": "a" * 43, "platform": "linux", "purpose": "", "grant_generation": 2,
+        })]):
+            reply, issued = self.call(app, path + "/reissue-grant", "POST",
+                {"csrf": csrf, "expected_generation": 1}, cookie)
+        self.assertTrue(reply["status"].startswith("200"))
+        self.assertEqual(issued["grant_generation"], 2)
+        self.assertEqual(issued["customer_command"], "")
+        self.assertIn("a" * 43, issued["operator_command"])
+
     def test_active_sessions_are_structured_without_html(self):
         app = self.app()
         cookie, _ = self.signed_in(app)
         with mock.patch.object(
             CONSOLE,
             "manager",
-            return_value="012345abcdef\t<customer>\tenrolled\t22000\nfedcba543210\told\tclosed\t22001\n",
+            return_value=json.dumps([
+                {"id": "012345abcdef", "customer": "<customer>", "status": "enrolled", "remote_port": "22000"},
+                {"id": "fedcba543210", "customer": "old", "status": "closed", "remote_port": "22001"},
+            ]),
         ):
             _, value = self.call(app, "/api/sessions", cookie=cookie)
         self.assertEqual(

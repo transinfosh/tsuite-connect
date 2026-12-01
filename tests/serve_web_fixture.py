@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 import tempfile
+import time
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 root = pathlib.Path(__file__).resolve().parents[1]
@@ -25,7 +26,7 @@ app = core.Application(settings)
 app.store.new_local_user_invite("operator", "Support Operator", False, "preview")
 token = app.store.new_local_user_invite("support-admin", "Support Admin", True, "preview")
 app.store.prepare_local_user_invite(token, core.hash_password("preview-password-123"), "JBSWY3DPEHPK3PXP")
-app.store.activate_local_user_invite(token)
+app.store.activate_local_user_invite(token, "JBSWY3DPEHPK3PXP")
 # QR rendering is supplied by the production qrencode dependency. This fixture
 # exercises invitation UI and real TOTP verification, with a synthetic SVG image.
 core.totp_qr_data_uri = lambda uri: (
@@ -86,6 +87,8 @@ def manager(*args, **kwargs):
         policy["idle_timeout_seconds"] = int(args[2])
         return json.dumps(policy)
     if action == "list":
+        if args[1:] == ("--json",):
+            return json.dumps(list(sessions.values()))
         return "\n".join(
             "\t".join(str(item[key]) for key in ("id", "customer", "status", "remote_port"))
             for item in sessions.values()
@@ -101,10 +104,28 @@ def manager(*args, **kwargs):
             "customer_command": "echo synthetic-customer-command",
             "operator_claim_token": "synthetic-grant",
             "token": "legacy",
+            "created_by": args[3],
+            "portable_operator": True,
+            "expires_at": int(time.time()) + 600,
+            "token_expires_at": int(time.time()) + 600,
+            "tunnel_reachable": False,
+            "grant_generation": 1,
+            "purpose": "",
+
             "idle_timeout_seconds": policy["idle_timeout_seconds"],
         }
         sessions[item["id"]] = item
         return json.dumps(item)
+    if action == "grant-status":
+        return json.dumps({"available": True, "generation": sessions[args[1]]["grant_generation"], "status": "pending"})
+    if action == "reissue-claim":
+        session = sessions[args[1]]
+        session["grant_generation"] += 1
+        return json.dumps(session | {"operator_claim_token": f"synthetic-rotated-{session['grant_generation']}"})
+    if action == "force-close-web":
+        session = sessions[args[1]]
+        session.update(status="closed", close_reason=json.loads(kwargs["input_text"])["reason"])
+        return ""
     if action == "close":
         if args[1] == "012345abcdef" and fail_close:
             fail_close = False

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import struct
 import contextlib
 import json
 import os
@@ -36,6 +38,7 @@ def run_manager(*arguments: str, input_text: str | None = None) -> int:
 		command,
 		check=False,
 		input=input_text,
+		stdin=subprocess.DEVNULL if input_text is None else None,
 		text=True,
 		stdout=sys.stdout,
 		stderr=sys.stderr,
@@ -47,10 +50,33 @@ def manager_output(*arguments: str) -> str:
 	command = [MANAGER, "--config", CONFIG, *arguments]
 	if os.geteuid() != 0:
 		command = ["sudo", "-n", *command]
-	result = subprocess.run(command, check=False, capture_output=True, text=True)
+	result = subprocess.run(command, check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 	if result.returncode:
 		raise ActionError(result.stderr.strip() or "无法读取会话状态")
 	return result.stdout
+
+
+def certificate_generation(bound_session: str) -> int:
+	# OpenSSH exposes the authenticated public certificate, never user-provided
+	# command input. Serial zero covers certificates issued before generations.
+	path = os.environ.get("SSH_USER_AUTH")
+	if not path:
+		raise ActionError("无法确认会话证书身份")
+	with open(path, "rb") as auth:
+		lines = auth.read(16385).splitlines()
+	for line in lines:
+		fields = line.split()
+		if len(fields) < 3 or fields[:2] != [b"publickey", b"ssh-ed25519-cert-v01@openssh.com"]:
+			continue
+		blob = base64.b64decode(fields[2], validate=True)
+		offset = 0
+		for _ in range(3):  # type, nonce, Ed25519 public key
+			offset += 4 + struct.unpack_from(">I", blob, offset)[0]
+		serial, kind, length = struct.unpack_from(">QII", blob, offset)
+		key_id = blob[offset + 16:offset + 16 + length]
+		if kind == 1 and key_id == f"tsuite-portable:{bound_session}".encode():
+			return serial
+	raise ActionError("会话证书身份无效")
 
 
 def relay_session(bound_session: str | None = None) -> int:
@@ -62,6 +88,12 @@ def relay_session(bound_session: str | None = None) -> int:
 		if arguments == ["show", bound_session]:
 			sys.stdout.write(manager_output("show", bound_session, "--json"))
 			return 0
+		if arguments == ["close", bound_session]:
+			generation = certificate_generation(bound_session)
+			return run_manager("close", bound_session, "--closed-by", f"certificate:{bound_session}",
+				"--mode", "force", "--reason", "绑定证书自行撤销会话",
+				"--certificate-generation", str(generation),
+				*(("--client-cleanup-reported",) if os.environ.get("TSUITE_CLIENT_CLEANUP_REPORTED") == "1" else ()))
 		if arguments != ["proxy", bound_session]:
 			raise ActionError("凭据仅允许访问绑定会话")
 	if arguments == ["self-test"]:
@@ -147,8 +179,9 @@ def read_create_request() -> dict[str, str]:
 	return fields
 
 
-def read_close_request() -> dict[str, str]:
-	value = read_request()
+def read_close_request(value=None) -> dict[str, str]:
+	if value is None:
+		value = read_request()
 	fields = {key: value.get(key) for key in ("closed_by", "mode", "reason")}
 	if not all(isinstance(item, str) for item in fields.values()):
 		raise ActionError("关闭会话请求字段无效")
@@ -167,7 +200,14 @@ def read_platform_request() -> dict[str, str]:
 	value = read_request()
 	if value.get("platform") not in {"linux", "windows"}:
 		raise ActionError("客户操作系统无效")
-	return {"platform": str(value["platform"])}
+	expected = value.get("expected_platform")
+	if expected not in (None, "linux", "windows", "pending"):
+		raise ActionError("原客户操作系统无效")
+	return {"platform": str(value["platform"]), "expected_platform": expected}
+
+
+def actor_option(flag: str, value: str) -> tuple[str, ...]:
+	return (flag + "=" + value,) if value.startswith("-") else (flag, value)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -180,7 +220,8 @@ def parser() -> argparse.ArgumentParser:
 	set_platform.add_argument("session_id", type=session_id)
 	close = subparsers.add_parser("close")
 	close.add_argument("session_id", type=session_id)
-	subparsers.add_parser("list")
+	subparsers.add_parser("list").add_argument("--json", action="store_true")
+	subparsers.add_parser("force-close-web").add_argument("session_id", type=session_id)
 	subparsers.add_parser("policy-show")
 	policy = subparsers.add_parser("policy-set")
 	policy.add_argument("--seconds", type=int, required=True)
@@ -214,8 +255,8 @@ def main(arguments: list[str] | None = None) -> int:
 			"create",
 			"--customer", request["customer"],
 			"--operator-public-key", "-",
-			"--created-by", request["created_by"],
-			"--purpose", request["purpose"],
+			*actor_option("--created-by", request["created_by"]),
+			"--purpose=" + request["purpose"],
 			"--platform", request["platform"],
 			"--json",
 			*(("--portable-operator",) if request["portable_operator"] else ()),
@@ -223,23 +264,37 @@ def main(arguments: list[str] | None = None) -> int:
 		)
 	if args.action == "show":
 		return run_manager("show", args.session_id, "--json")
-	if args.action == "close":
-		request = read_close_request()
+	if args.action in {"close", "force-close-web"}:
+		web = args.action == "force-close-web"
+		value = read_request()
+		request = read_close_request(value)
+		extra = []
+		if web:
+			provider, admin, request_id = value.get("provider"), value.get("is_admin"), value.get("request_id")
+			if (request["mode"] != "force" or provider not in ("github", "local") or type(admin) is not bool
+				or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{12}", request_id)):
+				raise ActionError("Web 强关身份无效")
+			extra = ["--web-provider", provider, "--request-id", request_id]
+			if not admin:
+				extra.append("--require-offline")
 		return run_manager(
 			"close", args.session_id,
-			"--closed-by", request["closed_by"],
+			*actor_option("--closed-by", request["closed_by"]),
 			"--mode", request["mode"],
-			"--reason", request["reason"],
+			"--reason=" + request["reason"],
+			*extra,
 		)
 	if args.action == "set-platform":
 		request = read_platform_request()
-		return run_manager("set-platform", args.session_id, request["platform"], "--json")
-	return run_manager("list")
+		expected = request.get("expected_platform")
+		return run_manager("set-platform", args.session_id, request["platform"], "--json",
+			*(("--expected-platform", expected) if expected else ()))
+	return run_manager("list", *(("--json",) if args.json else ()))
 
 
 if __name__ == "__main__":
 	try:
 		raise SystemExit(main())
-	except (ActionError, OSError, TypeError, ValueError) as error:
+	except (ActionError, OSError, TypeError, ValueError, struct.error) as error:
 		print(f"错误: {error}", file=sys.stderr)
 		raise SystemExit(1)
