@@ -33,8 +33,14 @@ func setPrivate(path string, directory bool) error {
 	if err != nil {
 		return err
 	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return err
+	}
+	// An elevated token can default to Administrators as owner. The private
+	// DACL grants the operator WRITE_OWNER before we assign their own SID.
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+		windows.OWNER_SECURITY_INFORMATION, user, nil, nil, nil)
 }
 
 func checkOrdinary(path string, directory bool) error {
