@@ -17,10 +17,18 @@ namespace TSuiteConnect {
         }
 
         public static void MakePrivate(string path, string sid, bool directory) {
-            FileSystemSecurity security = directory ? (FileSystemSecurity)new DirectorySecurity() : new FileSecurity();
+            const uint ownerInformation = 0x00000001u;
+            const uint daclInformation = 0x00000004u;
+            const uint protectedDaclInformation = 0x80000000u;
             string inheritance = directory ? "OICI" : "";
-            security.SetSecurityDescriptorSddlForm("D:P(A;" + inheritance + ";FA;;;" + sid + ")", AccessControlSections.Access);
-            Check(SetFileSecurity(path, 0x80000004u, security.GetSecurityDescriptorBinaryForm()));
+            RawSecurityDescriptor security = new RawSecurityDescriptor(
+                "O:" + sid + "D:P(A;" + inheritance + ";FA;;;" + sid + ")");
+            byte[] descriptor = new byte[security.BinaryLength];
+            security.GetBinaryForm(descriptor, 0);
+            Check(SetFileSecurity(path, protectedDaclInformation | daclInformation, descriptor));
+            // The operator gains WRITE_OWNER through the private DACL. An elevated
+            // token otherwise can leave Administrators as the object's owner.
+            Check(SetFileSecurity(path, ownerInformation, descriptor));
         }
 
         public static void StartDetached(string executable, string[] arguments) {
