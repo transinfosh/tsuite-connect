@@ -49,7 +49,7 @@ export default function App() {
           </>
         ) : (
           <>
-            <header className="border-b">
+            <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
               <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-6 gap-y-1 px-4 py-2 sm:flex-nowrap sm:px-6">
                 <a
                   className="flex items-center gap-2 font-semibold"
